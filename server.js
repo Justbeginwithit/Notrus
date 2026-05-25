@@ -1222,8 +1222,9 @@ function callTurnConfigured() {
 function createTurnRestCredential(username) {
   // coturn REST credentials are HMAC-SHA1 by protocol. The signed value is a
   // short-lived username, not stored password material.
-  // codeql[js/weak-cryptographic-algorithm]
-  return createHmac("sha1", CALL_TURN_SHARED_SECRET).update(username).digest("base64");
+  return createHmac("sha1", CALL_TURN_SHARED_SECRET) // codeql[js/weak-cryptographic-algorithm]
+    .update(username)
+    .digest("base64");
 }
 
 function callTurnCredentialForUser(userId) {

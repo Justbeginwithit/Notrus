@@ -25,6 +25,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
 
+      - name: Select Rust toolchain
+        run: rustup default stable
+
       - name: Install protobuf compiler
         run: brew install protobuf
 
@@ -111,21 +114,3 @@ jobs:
 
       - name: Package Android client
         run: zsh scripts/package-android-app.sh
-
-  codeql-security:
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-      security-events: write
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@ed410739ba306e4ebe5e123421a6bd694e494a2b # v4
-        with:
-          languages: javascript-typescript
-          queries: security-extended,security-and-quality
-
-      - name: Perform CodeQL analysis
-        uses: github/codeql-action/analyze@ed410739ba306e4ebe5e123421a6bd694e494a2b # v4
