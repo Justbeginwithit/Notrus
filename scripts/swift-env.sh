@@ -7,6 +7,12 @@ if [[ -d /Applications/Xcode.app/Contents/Developer ]]; then
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
 
+ORIGINAL_HOME="${HOME:-}"
+if [[ -n "$ORIGINAL_HOME" ]]; then
+  export CARGO_HOME="${CARGO_HOME:-$ORIGINAL_HOME/.cargo}"
+  export RUSTUP_HOME="${RUSTUP_HOME:-$ORIGINAL_HOME/.rustup}"
+fi
+
 export HOME="$ROOT_DIR/.build/swift-home"
 export XDG_CACHE_HOME="$ROOT_DIR/.build/xdg-cache"
 export TMPDIR="$ROOT_DIR/.build/tmp/"
