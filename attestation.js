@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { resolveAllowedCorsOrigin } from "./http-security.js";
 
 const execFileAsync = promisify(execFile);
 const PORT = Number(process.env.ATTESTATION_PORT || 3500);
@@ -30,14 +31,12 @@ function setApiHeaders(request, response) {
   response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("X-Content-Type-Options", "nosniff");
 
-  const origin = request.headers.origin;
-  if (ALLOW_ORIGINS.includes("*")) {
-    response.setHeader("Access-Control-Allow-Origin", "*");
-    return;
+  const allowedOrigin = resolveAllowedCorsOrigin(request.headers.origin, ALLOW_ORIGINS);
+  if (allowedOrigin) {
+    // nosemgrep: javascript.express.security.cors-misconfiguration.cors-misconfiguration - value comes only from resolveAllowedCorsOrigin's explicit allowlist.
+    response.setHeader("Access-Control-Allow-Origin", allowedOrigin);
   }
-
-  if (origin && ALLOW_ORIGINS.includes(origin)) {
-    response.setHeader("Access-Control-Allow-Origin", origin);
+  if (allowedOrigin && allowedOrigin !== "*") {
     response.setHeader("Vary", "Origin");
   }
 }

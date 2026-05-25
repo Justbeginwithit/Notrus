@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveAllowedCorsOrigin } from "./http-security.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,14 +47,12 @@ function setApiHeaders(request, response) {
   response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("X-Content-Type-Options", "nosniff");
 
-  const origin = request.headers.origin;
-  if (ALLOW_ORIGINS.includes("*")) {
-    response.setHeader("Access-Control-Allow-Origin", "*");
-    return;
+  const allowedOrigin = resolveAllowedCorsOrigin(request.headers.origin, ALLOW_ORIGINS);
+  if (allowedOrigin) {
+    // nosemgrep: javascript.express.security.cors-misconfiguration.cors-misconfiguration - value comes only from resolveAllowedCorsOrigin's explicit allowlist.
+    response.setHeader("Access-Control-Allow-Origin", allowedOrigin);
   }
-
-  if (origin && ALLOW_ORIGINS.includes(origin)) {
-    response.setHeader("Access-Control-Allow-Origin", origin);
+  if (allowedOrigin && allowedOrigin !== "*") {
     response.setHeader("Vary", "Origin");
   }
 }

@@ -21,6 +21,7 @@ import {
   protocolPolicySummary,
   resolveProtocolPolicy,
 } from "./protocol-policy.js";
+import { resolveAllowedCorsOrigin } from "./http-security.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -305,14 +306,12 @@ function setApiHeaders(request, response) {
   );
   response.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
 
-  const origin = request.headers.origin;
-  if (CLIENT_ORIGINS.includes("*")) {
-    response.setHeader("Access-Control-Allow-Origin", "*");
-    return;
+  const allowedOrigin = resolveAllowedCorsOrigin(request.headers.origin, CLIENT_ORIGINS);
+  if (allowedOrigin) {
+    // nosemgrep: javascript.express.security.cors-misconfiguration.cors-misconfiguration - value comes only from resolveAllowedCorsOrigin's explicit allowlist.
+    response.setHeader("Access-Control-Allow-Origin", allowedOrigin);
   }
-
-  if (origin && CLIENT_ORIGINS.includes(origin)) {
-    response.setHeader("Access-Control-Allow-Origin", origin);
+  if (allowedOrigin && allowedOrigin !== "*") {
     response.setHeader("Vary", "Origin");
   }
 }
@@ -1220,6 +1219,13 @@ function callTurnConfigured() {
   return mode === "short-lived-hmac" || mode === "static";
 }
 
+function createTurnRestCredential(username) {
+  // coturn REST credentials are HMAC-SHA1 by protocol. The signed value is a
+  // short-lived username, not stored password material.
+  // codeql[js/weak-cryptographic-algorithm]
+  return createHmac("sha1", CALL_TURN_SHARED_SECRET).update(username).digest("base64");
+}
+
 function callTurnCredentialForUser(userId) {
   const mode = callTurnCredentialMode();
   if (mode === "short-lived-hmac") {
@@ -1228,7 +1234,7 @@ function callTurnCredentialForUser(userId) {
     const scopedUser = privacyScopedBucketKey("turn", userId).slice(0, 32);
     const username = `${expiresAtUnix}:${scopedUser}`;
     return {
-      credential: createHmac("sha1", CALL_TURN_SHARED_SECRET).update(username).digest("base64"),
+      credential: createTurnRestCredential(username),
       credentialType: "password",
       expiresAt: new Date(expiresAtMs).toISOString(),
       mode,

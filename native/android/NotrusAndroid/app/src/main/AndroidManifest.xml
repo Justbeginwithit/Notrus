@@ -27,6 +27,7 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.NotrusAndroid"
         android:usesCleartextTraffic="false">
+        <!-- nosemgrep: java.android.security.exported_activity.exported_activity - Launcher activity must be exported for Android app launch. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"

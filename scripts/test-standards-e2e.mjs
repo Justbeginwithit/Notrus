@@ -237,6 +237,8 @@ async function main() {
   const useExistingRelay = process.env.NOTRUS_E2E_USE_EXISTING_RELAY === "true";
   const tempRoot = useExistingRelay ? null : await mkdtemp(path.join(tmpdir(), "notrus-standards-relay-"));
   if (tempRoot) {
+    await cp(path.join(ROOT_DIR, "http-security.js"), path.join(tempRoot, "http-security.js"));
+    await cp(path.join(ROOT_DIR, "package.json"), path.join(tempRoot, "package.json"));
     await cp(path.join(ROOT_DIR, "server.js"), path.join(tempRoot, "server.js"));
     await cp(path.join(ROOT_DIR, "protocol-policy.js"), path.join(tempRoot, "protocol-policy.js"));
   }
