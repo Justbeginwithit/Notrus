@@ -27,6 +27,22 @@ Configure message, attachment, report, and device-event retention for the deploy
 
 Encrypted attachments use chunked relay storage by default. Operators can tune `MAX_ATTACHMENT_BYTES`, `ATTACHMENT_CHUNK_MAX_BODY_BYTES`, `ATTACHMENT_CHUNK_MAX_PLAINTEXT_BYTES`, and `NOTRUS_ATTACHMENT_CHUNK_DIR`; the default client path supports up to 1 GB per attachment.
 
+## Future Calls
+
+Voice/video calls remain experimental. The relay exposes authenticated opaque call signaling and authenticated ICE-server discovery, and current Android/macOS builds can send signed call offers, answers, rejects, and hangups. A deployment still needs stable cross-platform media transport, lock-screen call UI containment, reliable background delivery or clearly documented platform limits, microphone/audio routing, call notification action hardening, spam controls, call metadata documentation, and IP privacy warnings before users should rely on calls as real audio/video communication.
+
+Call infrastructure environment:
+
+- `NOTRUS_ENABLE_CALL_SIGNALING=false` disables call signaling. Signaling is enabled by default for future-compatible clients.
+- `NOTRUS_ENABLE_VOICE_CALLS=true` exposes the voice-call capability flag used by native clients to show signed call signaling controls. It does not mean audio media is connected in this beta. `NOTRUS_ENABLE_VIDEO_CALLS=true` should stay off until native video media ships.
+- `NOTRUS_STUN_URLS` is a comma-separated list of `stun:` or `stuns:` URLs.
+- `NOTRUS_TURN_URLS` is a comma-separated list of `turn:` or `turns:` URLs.
+- Prefer `NOTRUS_TURN_SHARED_SECRET` for short-lived coturn REST credentials. Static `NOTRUS_TURN_USERNAME` plus `NOTRUS_TURN_PASSWORD` is supported only for controlled deployments.
+- `NOTRUS_TURN_CREDENTIAL_TTL_MS` defaults to 10 minutes and is clamped between 1 minute and 24 hours.
+- `CALL_SIGNAL_RETENTION_MS`, `RATE_CALL_SIGNAL_PER_IP`, `RATE_CALL_SIGNAL_PER_USER`, `RATE_CALL_ICE_PER_IP`, and `RATE_CALL_ICE_PER_USER` control call-signaling and ICE discovery retention/rate limits.
+
+Authenticated clients fetch ICE config from `GET /api/calls/ice-servers`; `?routing=turn-only` omits STUN and fails closed if TURN credentials are missing. `/api/health` reports call capability flags and TURN readiness, but never exposes TURN passwords, shared secrets, or generated credentials. Do not enable voice/video routes without the requirements in [encrypted-calls-roadmap.md](encrypted-calls-roadmap.md).
+
 ## Boundary
 
 Self-hosting reduces dependency on a third-party relay operator. It does not remove metadata visible to the relay.

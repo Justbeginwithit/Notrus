@@ -16,6 +16,12 @@ Notrus protects message and attachment content from the relay, but it does not e
 - Notification registration: hashed wake-up registration identifier, platform, registration mode, and device association.
 - Account reset, device revoke, and admin actions: event timing and state changes needed for safety and abuse handling.
 
+## Future call metadata
+
+Encrypted one-to-one voice call beta support stores short-lived opaque signaling records, and authenticated clients can fetch configured STUN/TURN ICE servers. Notrus documents relay-visible call metadata separately, including call timing, caller/callee or participant state needed for authorization, call ID/thread binding, ICE candidate exchange timing, TURN usage, IP/network metadata, missed/rejected/busy state, and notification wakeups.
+
+Call event-stream payloads must remain generic. Detailed call state should be fetched through authenticated sync or authenticated call-signaling routes, not exposed in public wake-up payloads. See [encrypted-calls-roadmap.md](encrypted-calls-roadmap.md).
+
 ## Minimization rules
 
 - Routine requests use session tokens, mailbox handles, and short-lived delivery capabilities.

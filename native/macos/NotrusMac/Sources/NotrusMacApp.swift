@@ -6,7 +6,13 @@ import UserNotifications
 private extension Notification.Name {
     static let notrusFocusSearch = Notification.Name("NotrusMac.FocusSearch")
     static let notrusOpenThreadFromNotification = Notification.Name("NotrusMac.OpenThreadFromNotification")
+    static let notrusCallNotificationAction = Notification.Name("NotrusMac.CallNotificationAction")
 }
+
+private let notrusCallCategoryIdentifier = "notrus-call"
+private let notrusCallAnswerActionIdentifier = "notrus-call-answer"
+private let notrusCallDeclineActionIdentifier = "notrus-call-decline"
+private let notrusCallsDetailSelectionId = "__notrus_calls__"
 
 enum NotrusHapticFeedback {
     static func perform(
@@ -31,6 +37,22 @@ final class NotrusMacNotificationDelegate: NSObject, UNUserNotificationCenterDel
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        if response.actionIdentifier == notrusCallAnswerActionIdentifier ||
+            response.actionIdentifier == notrusCallDeclineActionIdentifier {
+            let userInfo = response.notification.request.content.userInfo
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(
+                    name: .notrusCallNotificationAction,
+                    object: [
+                        "action": response.actionIdentifier,
+                        "threadId": userInfo["threadId"] as? String ?? "",
+                        "callId": userInfo["callId"] as? String ?? "",
+                    ]
+                )
+            }
+            completionHandler()
+            return
+        }
         if let threadId = response.notification.request.content.userInfo["threadId"] as? String {
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: .notrusOpenThreadFromNotification, object: threadId)
@@ -50,7 +72,25 @@ final class NotrusMacNotificationDelegate: NSObject, UNUserNotificationCenterDel
 
 final class NotrusMacAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
-        UNUserNotificationCenter.current().delegate = NotrusMacNotificationDelegate.shared
+        let center = UNUserNotificationCenter.current()
+        let answer = UNNotificationAction(
+            identifier: notrusCallAnswerActionIdentifier,
+            title: "Answer",
+            options: [.foreground]
+        )
+        let decline = UNNotificationAction(
+            identifier: notrusCallDeclineActionIdentifier,
+            title: "Decline",
+            options: [.destructive]
+        )
+        let callCategory = UNNotificationCategory(
+            identifier: notrusCallCategoryIdentifier,
+            actions: [answer, decline],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([callCategory])
+        center.delegate = NotrusMacNotificationDelegate.shared
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -279,26 +319,12 @@ struct RootView: View {
 
 struct AppBackdrop: View {
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [NotrusPalette.backdropStart, NotrusPalette.backdropMid, NotrusPalette.backdropEnd],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
-
-            Circle()
-                .fill(NotrusPalette.accent.opacity(0.09))
-                .frame(width: 560, height: 560)
-                .blur(radius: 40)
-                .offset(x: -260, y: -260)
-
-            Circle()
-                .fill(NotrusPalette.depth.opacity(0.07))
-                .frame(width: 640, height: 640)
-                .blur(radius: 50)
-                .offset(x: 320, y: 300)
-        }
+        LinearGradient(
+            colors: [NotrusPalette.backdropStart, NotrusPalette.canvas],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        .ignoresSafeArea()
     }
 }
 
@@ -672,25 +698,69 @@ struct LabeledField<Content: View>: View {
 struct WorkspaceView: View {
     @EnvironmentObject private var model: AppModel
     @State private var threadSearchText = ""
+    @State private var callFullscreenVisible = false
     @FocusState private var threadSearchFocused: Bool
 
     var body: some View {
-        NavigationSplitView {
-            sidebar
-                .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 360)
-        } content: {
-            threadList
-                .navigationSplitViewColumnWidth(min: 280, ideal: 340, max: 440)
-        } detail: {
-            detailPane
+        ZStack {
+            NavigationSplitView {
+                sidebar
+                    .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 360)
+            } content: {
+                threadList
+                    .navigationSplitViewColumnWidth(min: 280, ideal: 340, max: 440)
+            } detail: {
+                detailPane
+            }
+            .navigationSplitViewStyle(.balanced)
+            .safeAreaInset(edge: .bottom) {
+                if let call = model.activeCall, !callFullscreenVisible {
+                    MacCompactCallPill(call: call) {
+                        callFullscreenVisible = true
+                    }
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+
+            if callFullscreenVisible, let call = model.activeCall {
+                MacFullScreenCallView(
+                    call: call,
+                    minimize: { callFullscreenVisible = false }
+                )
+                .transition(.opacity)
+                .zIndex(4)
+            }
         }
-        .navigationSplitViewStyle(.balanced)
+        .onChange(of: model.activeCall?.callId) { callId in
+            callFullscreenVisible = callId != nil
+        }
         .onReceive(NotificationCenter.default.publisher(for: .notrusFocusSearch)) { _ in
             threadSearchFocused = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .notrusOpenThreadFromNotification)) { notification in
             if let threadId = notification.object as? String {
                 model.selectedThreadID = threadId
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .notrusCallNotificationAction)) { notification in
+            guard
+                let payload = notification.object as? [String: String],
+                let action = payload["action"]
+            else {
+                return
+            }
+            if let threadId = payload["threadId"], !threadId.isEmpty {
+                model.selectedThreadID = threadId
+            }
+            callFullscreenVisible = true
+            Task {
+                if action == notrusCallAnswerActionIdentifier {
+                    await model.acceptActiveCall()
+                } else if action == notrusCallDeclineActionIdentifier {
+                    await model.declineActiveCall()
+                }
             }
         }
         .onAppear {
@@ -856,6 +926,14 @@ struct WorkspaceView: View {
                 }
             }
 
+            Section("Calls") {
+                Button {
+                    model.selectedThreadID = notrusCallsDetailSelectionId
+                } label: {
+                    Label("Calls", systemImage: "phone")
+                }
+            }
+
             Section {
                 Button("Account Center…") {
                     model.accountCenterPresented = true
@@ -866,12 +944,17 @@ struct WorkspaceView: View {
     }
 
     private var threadList: some View {
-        Group {
-            if model.threads.isEmpty && model.archivedThreads.isEmpty {
-                ThreadEmptyState()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .padding(20)
-            } else {
+        VStack(spacing: 0) {
+            MacSidebarSearchField(text: $threadSearchText, focused: $threadSearchFocused)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+
+            Group {
+                if model.threads.isEmpty && model.archivedThreads.isEmpty {
+                    ThreadEmptyState()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(20)
+                } else {
                 List(selection: $model.selectedThreadID) {
                     Section("Chats") {
                         ForEach(filteredThreads) { thread in
@@ -925,16 +1008,19 @@ struct WorkspaceView: View {
                     }
                 }
                 .listStyle(.inset)
-                .searchable(text: $threadSearchText, placement: .toolbar, prompt: "Search chats or contacts")
-                .focused($threadSearchFocused)
+                }
             }
         }
     }
 
     private var detailPane: some View {
         Group {
-            if let thread = model.selectedThread {
+            if model.selectedThreadID == notrusCallsDetailSelectionId {
+                MacCallsView()
+                    .padding(16)
+            } else if let thread = model.selectedThread {
                 ConversationView(thread: thread)
+                    .id(thread.id)
                     .padding(16)
             } else {
                 EmptyDetailPane()
@@ -943,6 +1029,44 @@ struct WorkspaceView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(NotrusPalette.panel.opacity(0.92))
+    }
+}
+
+struct MacSidebarSearchField: View {
+    @Binding var text: String
+    let focused: FocusState<Bool>.Binding
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+
+            TextField("Search chats", text: $text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .focused(focused)
+
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityLabel("Clear search")
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 30)
+        .background(.quaternary.opacity(0.55), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(.separator.opacity(0.32), lineWidth: 0.7)
+        )
     }
 }
 
@@ -1379,12 +1503,27 @@ struct ProtocolBadge: View {
     }
 }
 
+private struct MessageDisplayMetadata {
+    let deliveryReceiptSummary: String?
+    let readReceiptSummary: String?
+    let messageInfoText: String
+
+    static func fallback(for message: DecryptedMessage) -> MessageDisplayMetadata {
+        MessageDisplayMetadata(
+            deliveryReceiptSummary: nil,
+            readReceiptSummary: nil,
+            messageInfoText: "Sent: \(message.createdAt)"
+        )
+    }
+}
+
 struct ConversationView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let thread: ConversationThread
     @State private var messageSearchText = ""
     @State private var activeSearchMatchIndex = 0
+    @State private var lastAutoScrolledMessageID: String?
 
     private var messageSearchMatches: [String] {
         let query = messageSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1404,6 +1543,10 @@ struct ConversationView: View {
         let matches = messageSearchMatches
         let matchSet = Set(matches)
         let activeMatchId = matches[safe: activeSearchMatchIndex]
+        let metadataByMessageId = buildMessageMetadataById(
+            currentUserId: model.currentIdentity?.id,
+            showReadReceipts: model.showReadReceiptsFromOthers
+        )
 
         VStack(alignment: .leading, spacing: 18) {
             ConversationHeader(thread: thread)
@@ -1424,6 +1567,10 @@ struct ConversationView: View {
                     text: "A blocked contact is part of this conversation on this Mac. Sending stays disabled until you unblock them.",
                     tone: .warning
                 )
+            }
+
+            if let call = model.activeCall, call.threadId == thread.id {
+                CallControlPanel(call: call)
             }
 
             ScrollViewReader { scrollProxy in
@@ -1448,12 +1595,13 @@ struct ConversationView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 12) {
                             ForEach(thread.messages) { message in
+                                let metadata = metadataByMessageId[message.id] ?? .fallback(for: message)
                                 MessageBubble(
                                     message: message,
                                     isCurrentUser: message.senderId == model.currentIdentity?.id,
-                                    deliveryReceiptSummary: model.deliveryReceiptSummary(for: message, in: thread),
-                                    readReceiptSummary: model.readReceiptSummary(for: message, in: thread),
-                                    messageInfoText: model.messageInfoText(for: message, in: thread),
+                                    deliveryReceiptSummary: metadata.deliveryReceiptSummary,
+                                    readReceiptSummary: metadata.readReceiptSummary,
+                                    messageInfoText: metadata.messageInfoText,
                                     searchQuery: messageSearchText,
                                     searchMatchActive: activeMatchId == message.id,
                                     searchMatchVisible: matchSet.contains(message.id),
@@ -1488,13 +1636,22 @@ struct ConversationView: View {
                     }
                 }
                 .onAppear {
+                    lastAutoScrolledMessageID = thread.messages.last?.id
                     scrollToLatestMessage(using: scrollProxy, animated: false)
                 }
                 .onChange(of: thread.id) { _ in
+                    messageSearchText = ""
+                    activeSearchMatchIndex = 0
+                    lastAutoScrolledMessageID = thread.messages.last?.id
                     scrollToLatestMessage(using: scrollProxy, animated: false)
                 }
-                .onChange(of: thread.messages.last?.id) { _ in
-                    if messageSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                .onChange(of: thread.messages.last?.id) { latestId in
+                    guard latestId != lastAutoScrolledMessageID else {
+                        return
+                    }
+                    lastAutoScrolledMessageID = latestId
+                    if messageSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       thread.messages.last?.senderId == model.currentIdentity?.id {
                         scrollToLatestMessage(using: scrollProxy, animated: true)
                     }
                 }
@@ -1544,16 +1701,103 @@ struct ConversationView: View {
             } else {
                 proxy.scrollTo(bottomAnchorId, anchor: .bottom)
             }
-
-            try? await Task.sleep(nanoseconds: 80_000_000)
-            if shouldAnimate {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-                }
-            } else {
-                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-            }
         }
+    }
+
+    private func buildMessageMetadataById(
+        currentUserId: String?,
+        showReadReceipts: Bool
+    ) -> [String: MessageDisplayMetadata] {
+        let orderedMessageIds = thread.rawThread.messages.map(\.id)
+        let indexByMessageId = Dictionary(uniqueKeysWithValues: orderedMessageIds.enumerated().map { ($0.element, $0.offset) })
+        let recipients = thread.participants
+            .filter { $0.id != currentUserId }
+            .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        let deliveryByUserId = latestDeliveryReceiptIndexes(indexByMessageId: indexByMessageId)
+        let readByUserId = latestReadReceiptIndexes(indexByMessageId: indexByMessageId)
+
+        return thread.messages.reduce(into: [String: MessageDisplayMetadata]()) { partial, message in
+            let messageIndex = indexByMessageId[message.id] ?? -1
+            guard message.senderId == currentUserId else {
+                var lines = ["Sent: \(message.createdAt)"]
+                lines.append("Delivered: stored on this Mac after sync")
+                lines.append(showReadReceipts ? "Read: local to this Mac" : "Read: hidden on this Mac")
+                if message.status != "ok" {
+                    lines.append("State: \(message.status)")
+                }
+                partial[message.id] = MessageDisplayMetadata(
+                    deliveryReceiptSummary: nil,
+                    readReceiptSummary: nil,
+                    messageInfoText: lines.joined(separator: "\n")
+                )
+                return
+            }
+
+            let deliveredRecipients = recipients.filter { recipient in
+                (deliveryByUserId[recipient.id]?.index ?? -1) >= messageIndex
+            }
+            let readRecipients = recipients.filter { recipient in
+                (readByUserId[recipient.id]?.index ?? -1) >= messageIndex
+            }
+            let deliverySummary = deliveredRecipients.isEmpty ? nil :
+                deliveredRecipients.count == 1 ? "Delivered to \(deliveredRecipients[0].displayName)" : "Delivered to \(deliveredRecipients.count) people"
+            let readSummary = readRecipients.isEmpty ? nil :
+                readRecipients.count == 1 ? "Read by \(readRecipients[0].displayName)" : "Read by \(readRecipients.count) people"
+
+            var lines = ["Sent: \(message.createdAt)"]
+            lines.append("Delivered to: \(receiptLabels(for: deliveredRecipients, receipts: deliveryByUserId, empty: "None yet"))")
+            lines.append(showReadReceipts ? "Read by: \(receiptLabels(for: readRecipients, receipts: readByUserId, empty: "None yet"))" : "Read by: hidden on this Mac")
+            let deliveredIds = Set(deliveredRecipients.map(\.id))
+            let missingNames = recipients
+                .filter { !deliveredIds.contains($0.id) }
+                .map(\.displayName)
+            lines.append("Not delivered yet: \(missingNames.isEmpty ? "None" : missingNames.joined(separator: ", "))")
+            lines.append("Failed: None reported")
+            if message.status != "ok" {
+                lines.append("State: \(message.status)")
+            }
+
+            partial[message.id] = MessageDisplayMetadata(
+                deliveryReceiptSummary: deliverySummary,
+                readReceiptSummary: showReadReceipts ? readSummary : nil,
+                messageInfoText: lines.joined(separator: "\n")
+            )
+        }
+    }
+
+    private func latestDeliveryReceiptIndexes(
+        indexByMessageId: [String: Int]
+    ) -> [String: (index: Int, timestamp: String)] {
+        (thread.rawThread.deliveryReceipts ?? []).reduce(into: [String: (index: Int, timestamp: String)]()) { partial, receipt in
+            let index = indexByMessageId[receipt.lastDeliveredMessageId] ?? -1
+            guard index >= (partial[receipt.userId]?.index ?? -1) else {
+                return
+            }
+            partial[receipt.userId] = (index, receipt.deliveredAt)
+        }
+    }
+
+    private func latestReadReceiptIndexes(
+        indexByMessageId: [String: Int]
+    ) -> [String: (index: Int, timestamp: String)] {
+        (thread.rawThread.readReceipts ?? []).reduce(into: [String: (index: Int, timestamp: String)]()) { partial, receipt in
+            let index = indexByMessageId[receipt.lastReadMessageId] ?? -1
+            guard index >= (partial[receipt.userId]?.index ?? -1) else {
+                return
+            }
+            partial[receipt.userId] = (index, receipt.readAt)
+        }
+    }
+
+    private func receiptLabels(
+        for recipients: [RelayUser],
+        receipts: [String: (index: Int, timestamp: String)],
+        empty: String
+    ) -> String {
+        let labels = recipients.compactMap { recipient in
+            receipts[recipient.id].map { "\(recipient.displayName) - \($0.timestamp)" }
+        }
+        return labels.isEmpty ? empty : labels.joined(separator: ", ")
     }
 
     private var bottomAnchorId: String {
@@ -1668,13 +1912,37 @@ struct ConversationMessageSearchBar: View {
 struct ConversationHeader: View {
     @EnvironmentObject private var model: AppModel
     let thread: ConversationThread
+    @State private var conversationInfoPresented = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
                 titleBlock
                 Spacer(minLength: 8)
-                ProtocolBadge(label: thread.protocolLabel, supported: thread.supported)
+                Button {
+                    conversationInfoPresented = true
+                } label: {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Conversation info")
+                .popover(isPresented: $conversationInfoPresented) {
+                    ConversationInfoPanel(thread: thread)
+                        .environmentObject(model)
+                }
+                Button {
+                    NotrusHapticFeedback.perform(.generic, enabled: model.hapticFeedbackEnabled)
+                    Task {
+                        await model.startVoiceCall(thread: thread)
+                    }
+                } label: {
+                    Image(systemName: "phone")
+                        .foregroundStyle(callAvailable ? NotrusPalette.accent : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help(callAvailable ? "Start encrypted voice call" : "Voice call unavailable")
+                .disabled(!callAvailable || model.isBusy)
                 Button {
                     NotrusHapticFeedback.perform(.generic, enabled: model.hapticFeedbackEnabled)
                     Task {
@@ -1734,6 +2002,14 @@ struct ConversationHeader: View {
         .padding(.bottom, 4)
     }
 
+    private var callAvailable: Bool {
+        model.callsEnabled &&
+        model.relayHealthStatus?.calls?.signalingEnabled == true &&
+        model.relayHealthStatus?.calls?.voiceEnabled == true &&
+        thread.rawThread.participantIds.count == 2 &&
+        model.activeCall == nil
+    }
+
     private var titleBlock: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(thread.title)
@@ -1759,6 +2035,627 @@ struct ConversationHeader: View {
             }
         }
     }
+}
+
+struct DetailLine: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 12)
+            Text(value)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+}
+
+struct ConversationInfoPanel: View {
+    @EnvironmentObject private var model: AppModel
+    let thread: ConversationThread
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Conversation Info")
+                .font(.headline)
+            VStack(alignment: .leading, spacing: 8) {
+                DetailLine(label: "Protocol", value: thread.protocolLabel)
+                DetailLine(label: "Transport", value: thread.rawThread.protocolField ?? "unknown")
+                DetailLine(label: "Participants", value: "\(thread.participants.count)")
+                DetailLine(label: "Local access", value: thread.supported ? "Can decrypt and send" : "Read only")
+                DetailLine(label: "Notifications", value: model.isThreadMuted(thread.id) ? "Muted" : "Enabled")
+            }
+            .font(.callout)
+        }
+        .padding(18)
+        .frame(width: 320, alignment: .leading)
+    }
+}
+
+struct CallControlPanel: View {
+    @EnvironmentObject private var model: AppModel
+    let call: ActiveCallState
+
+    private var terminal: Bool {
+        call.phase == .ended || call.phase == .failed || call.phase == .timedOut || call.phase == .permissionDenied
+    }
+
+    private var permissionBlocked: Bool {
+        call.phase == .permissionDenied
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: "phone.circle.fill")
+                    .font(.system(size: 34, weight: .semibold))
+                    .foregroundStyle(NotrusPalette.accent)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(callPhaseLabel(call))
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    Text(call.remoteName)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    CallDurationLabel(call: call)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                MetadataChip(label: call.direction == .incoming ? "Incoming" : "Outgoing")
+            }
+
+            Text("\(call.routingStatus) \(call.mediaStatus)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                if call.phase == .incoming {
+                    Button {
+                        NotrusHapticFeedback.perform(.generic, enabled: model.hapticFeedbackEnabled)
+                        Task { await model.acceptActiveCall() }
+                    } label: {
+                        Label("Answer", systemImage: "phone.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button(role: .destructive) {
+                        NotrusHapticFeedback.perform(.levelChange, enabled: model.hapticFeedbackEnabled)
+                        Task { await model.declineActiveCall() }
+                    } label: {
+                        Label("Decline", systemImage: "phone.down.fill")
+                    }
+                    .buttonStyle(.bordered)
+                } else if permissionBlocked {
+                    Button {
+                        model.openMicrophonePrivacySettings()
+                    } label: {
+                        Label("Open Microphone Settings", systemImage: "gear")
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        model.dismissActiveCall()
+                    } label: {
+                        Label("Close", systemImage: "xmark")
+                    }
+                    .buttonStyle(.bordered)
+                } else if terminal {
+                    Button {
+                        NotrusHapticFeedback.perform(.alignment, enabled: model.hapticFeedbackEnabled)
+                        model.dismissActiveCall()
+                    } label: {
+                        Label("Dismiss", systemImage: "xmark")
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    Button {
+                        NotrusHapticFeedback.perform(.alignment, enabled: model.hapticFeedbackEnabled)
+                        model.toggleActiveCallMuted()
+                    } label: {
+                        Label(call.muted ? "Muted" : "Mute", systemImage: call.muted ? "mic.slash.fill" : "mic.fill")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        NotrusHapticFeedback.perform(.alignment, enabled: model.hapticFeedbackEnabled)
+                        model.toggleActiveCallSpeaker()
+                    } label: {
+                        Label(call.speakerEnabled ? "Speaker On" : "Speaker", systemImage: "speaker.wave.2.fill")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button(role: .destructive) {
+                        NotrusHapticFeedback.perform(.levelChange, enabled: model.hapticFeedbackEnabled)
+                        Task { await model.endActiveCall() }
+                    } label: {
+                        Label("End", systemImage: "phone.down.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .padding(16)
+        .background(NotrusPalette.panelStrong, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private func callPhaseLabel(_ call: ActiveCallState) -> String {
+        switch call.phase {
+        case .requestingPermission: return "Microphone permission required"
+        case .permissionDenied: return "Microphone permission required"
+        case .incoming: return "Incoming encrypted voice call"
+        case .calling: return "Starting encrypted voice call"
+        case .ringing: return "Ringing"
+        case .signalingReady: return "Connected"
+        case .ended: return "Call ended"
+        case .failed: return "Call failed"
+        case .timedOut: return "Call timed out"
+        }
+    }
+}
+
+struct MacCallHistoryRow: Identifiable {
+    let id: String
+    let thread: ConversationThread
+    let signal: RelayCallSignal
+    let remoteName: String
+    let title: String
+    let subtitle: String
+    let failed: Bool
+}
+
+struct MacCallsView: View {
+    @EnvironmentObject private var model: AppModel
+
+    private var rows: [MacCallHistoryRow] {
+        callHistoryRows()
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Calls")
+                            .font(.largeTitle.weight(.bold))
+                        Text("Voice call signaling, missed calls, and recent call activity.")
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        model.accountCenterPresented = true
+                    } label: {
+                        Label("Call Settings", systemImage: "gear")
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle())
+                }
+
+                if let call = model.activeCall {
+                    CallControlPanel(call: call)
+                }
+
+                if rows.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("No call history yet")
+                            .font(.title3.weight(.semibold))
+                        Text("Recent incoming, outgoing, missed, failed, and ended calls will appear here after call signaling is synced.")
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(NotrusPalette.panelStrong, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                } else {
+                    VStack(spacing: 12) {
+                        ForEach(rows) { row in
+                            MacCallHistoryListRow(row: row)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: 760, alignment: .leading)
+            .padding(.bottom, 28)
+        }
+    }
+
+    private func callHistoryRows() -> [MacCallHistoryRow] {
+        var latestByCallId: [String: (thread: ConversationThread, signal: RelayCallSignal)] = [:]
+        for thread in model.threads + model.archivedThreads {
+            for signal in thread.rawThread.callSignals ?? [] {
+                if latestByCallId[signal.callId]?.signal.createdAt ?? "" < signal.createdAt {
+                    latestByCallId[signal.callId] = (thread, signal)
+                }
+            }
+        }
+        return latestByCallId.values.map { item in
+            let incoming = item.signal.senderId != model.currentIdentity?.id
+            let remote = item.thread.participants.first { participant in
+                incoming ? participant.id == item.signal.senderId : participant.id != model.currentIdentity?.id
+            }
+            let remoteName = remote.map { $0.displayName.isEmpty ? $0.username : $0.displayName } ?? item.thread.title
+            return MacCallHistoryRow(
+                id: "\(item.thread.id)-\(item.signal.callId)",
+                thread: item.thread,
+                signal: item.signal,
+                remoteName: remoteName,
+                title: callHistoryTitle(kind: item.signal.kind, incoming: incoming),
+                subtitle: relativeDate(item.signal.createdAt),
+                failed: ["call-error", "call-timeout", "call-missed"].contains(item.signal.kind)
+            )
+        }
+        .sorted { $0.signal.createdAt > $1.signal.createdAt }
+    }
+
+    private func callHistoryTitle(kind: String, incoming: Bool) -> String {
+        switch kind {
+        case "call-offer": return incoming ? "Incoming voice call" : "Outgoing voice call"
+        case "call-answer", "call-accepted": return "Connected call"
+        case "call-rejected": return incoming ? "Declined call" : "Call declined"
+        case "call-busy": return "Busy"
+        case "call-timeout", "call-missed": return incoming ? "Missed call" : "Unanswered call"
+        case "call-ended": return "Ended call"
+        case "call-error": return "Failed call"
+        default: return kind.replacingOccurrences(of: "-", with: " ").capitalized
+        }
+    }
+}
+
+struct MacCallHistoryListRow: View {
+    @EnvironmentObject private var model: AppModel
+    let row: MacCallHistoryRow
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: row.failed ? "phone.down.fill" : "phone.fill")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(row.failed ? Color.red : NotrusPalette.accent)
+                .frame(width: 28, height: 28)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row.remoteName)
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .lineLimit(1)
+                Text(row.title)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text(row.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button {
+                model.selectedThreadID = row.thread.id
+            } label: {
+                Label("Open Chat", systemImage: "message")
+            }
+            .buttonStyle(SecondaryActionButtonStyle())
+
+            Button {
+                Task {
+                    await model.startVoiceCall(thread: row.thread)
+                }
+            } label: {
+                Label("Call", systemImage: "phone")
+            }
+            .buttonStyle(PrimaryActionButtonStyle())
+            .disabled(model.activeCall != nil || row.thread.rawThread.participantIds.count != 2)
+        }
+        .padding(16)
+        .background(NotrusPalette.panelStrong, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+struct MacFullScreenCallView: View {
+    @EnvironmentObject private var model: AppModel
+    let call: ActiveCallState
+    let minimize: () -> Void
+
+    private var terminal: Bool {
+        call.phase == .ended || call.phase == .failed || call.phase == .timedOut
+    }
+
+    private var permissionBlocked: Bool {
+        call.phase == .permissionDenied || call.phase == .requestingPermission
+    }
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Rectangle()
+                .fill(NotrusPalette.canvas)
+                .ignoresSafeArea()
+
+            HStack(spacing: 10) {
+                Button {
+                    minimize()
+                } label: {
+                    Label("Minimize", systemImage: "chevron.down")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    if terminal || call.phase == .permissionDenied {
+                        model.dismissActiveCall()
+                    } else {
+                        minimize()
+                    }
+                } label: {
+                    Label(terminal || call.phase == .permissionDenied ? "Close" : "Back", systemImage: "xmark")
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding(22)
+
+            VStack(spacing: 18) {
+                Image(systemName: permissionBlocked ? "mic.slash.circle.fill" : "phone.circle.fill")
+                    .font(.system(size: 96, weight: .semibold))
+                    .foregroundStyle(permissionBlocked || call.phase == .failed ? .red : NotrusPalette.accent)
+
+                Text(call.remoteName)
+                    .font(.system(size: 34, weight: .semibold, design: .rounded))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+
+                Text(callPhaseLabel(call))
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+
+                CallDurationLabel(call: call)
+                    .font(.system(size: 28, weight: .semibold, design: .rounded))
+                    .foregroundStyle(NotrusPalette.ink)
+
+                Text("\(call.routingStatus) \(call.mediaStatus)")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 620)
+
+                HStack(spacing: 8) {
+                    MetadataChip(label: call.direction == .incoming ? "Incoming" : "Outgoing")
+                    MetadataChip(label: "Authenticated signaling")
+                    MetadataChip(label: call.speakerEnabled ? "Speaker" : "Default output")
+                    MetadataChip(label: call.muted ? "Muted" : "Mic ready")
+                }
+
+                controls
+                    .padding(.top, 8)
+            }
+            .frame(maxWidth: 760)
+            .padding(36)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var controls: some View {
+        if call.phase == .incoming {
+            HStack(spacing: 14) {
+                Button {
+                    NotrusHapticFeedback.perform(.generic, enabled: model.hapticFeedbackEnabled)
+                    Task { await model.acceptActiveCall() }
+                } label: {
+                    Label("Answer", systemImage: "phone.fill")
+                        .frame(minWidth: 120)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+
+                Button(role: .destructive) {
+                    NotrusHapticFeedback.perform(.levelChange, enabled: model.hapticFeedbackEnabled)
+                    Task { await model.declineActiveCall() }
+                } label: {
+                    Label("Decline", systemImage: "phone.down.fill")
+                        .frame(minWidth: 120)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+            }
+        } else if permissionBlocked {
+            VStack(spacing: 10) {
+                Button {
+                    model.openMicrophonePrivacySettings()
+                } label: {
+                    Label("Open Microphone Settings", systemImage: "gear")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+
+                Button {
+                    model.dismissActiveCall()
+                } label: {
+                    Label("Close call", systemImage: "xmark")
+                }
+                .buttonStyle(.bordered)
+            }
+        } else if terminal {
+            Button {
+                model.dismissActiveCall()
+            } label: {
+                Label("Dismiss", systemImage: "xmark")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        } else {
+            HStack(spacing: 16) {
+                Button {
+                    NotrusHapticFeedback.perform(.alignment, enabled: model.hapticFeedbackEnabled)
+                    model.toggleActiveCallMuted()
+                } label: {
+                    Label(call.muted ? "Unmute" : "Mute", systemImage: call.muted ? "mic.slash.fill" : "mic.fill")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+
+                Button {
+                    NotrusHapticFeedback.perform(.alignment, enabled: model.hapticFeedbackEnabled)
+                    model.toggleActiveCallSpeaker()
+                } label: {
+                    Label(call.speakerEnabled ? "Speaker On" : "Speaker", systemImage: "speaker.wave.2.fill")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+
+                Button(role: .destructive) {
+                    NotrusHapticFeedback.perform(.levelChange, enabled: model.hapticFeedbackEnabled)
+                    Task { await model.endActiveCall() }
+                } label: {
+                    Label("End", systemImage: "phone.down.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            }
+        }
+    }
+
+    private func callPhaseLabel(_ call: ActiveCallState) -> String {
+        switch call.phase {
+        case .requestingPermission: return "Requesting microphone permission"
+        case .permissionDenied: return "Microphone permission required"
+        case .incoming: return "Incoming encrypted voice call"
+        case .calling: return "Starting encrypted voice call"
+        case .ringing: return "Ringing"
+        case .signalingReady: return "Connected"
+        case .ended: return "Call ended"
+        case .failed: return "Call failed"
+        case .timedOut: return "Call timed out"
+        }
+    }
+}
+
+struct MacCompactCallPill: View {
+    @EnvironmentObject private var model: AppModel
+    let call: ActiveCallState
+    let expand: () -> Void
+
+    private var terminal: Bool {
+        call.phase == .ended || call.phase == .failed || call.phase == .timedOut || call.phase == .permissionDenied
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: iconName)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(NotrusPalette.accent)
+                .frame(width: 26, height: 26)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(call.remoteName)
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .lineLimit(1)
+                Text(statusLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                CallDurationLabel(call: call)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 10)
+
+            Button {
+                expand()
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .accessibilityLabel("Open call")
+            }
+            .buttonStyle(.borderless)
+
+            Button(role: terminal ? nil : .destructive) {
+                if terminal {
+                    model.dismissActiveCall()
+                } else {
+                    Task { await model.endActiveCall() }
+                }
+            } label: {
+                Image(systemName: terminal ? "xmark" : "phone.down.fill")
+                    .accessibilityLabel(terminal ? "Dismiss call" : "End call")
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(maxWidth: 420)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(NotrusPalette.panelStrong.opacity(0.7), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.14), radius: 18, x: 0, y: 8)
+    }
+
+    private var iconName: String {
+        switch call.phase {
+        case .permissionDenied:
+            return "mic.slash.fill"
+        case .ended, .failed, .timedOut:
+            return "phone.down.fill"
+        default:
+            return "phone.fill"
+        }
+    }
+
+    private var statusLabel: String {
+        switch call.phase {
+        case .requestingPermission: return "Requesting microphone access"
+        case .permissionDenied: return "Microphone permission required"
+        case .incoming: return "Incoming voice call"
+        case .calling: return "Calling"
+        case .ringing: return "Ringing"
+        case .signalingReady: return "Connected"
+        case .ended: return "Ended"
+        case .failed: return "Failed"
+        case .timedOut: return "Timed out"
+        }
+    }
+}
+
+struct CallDurationLabel: View {
+    let call: ActiveCallState
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { context in
+            if let label = callDurationLabel(call, now: context.date) {
+                Text(label)
+                    .monospacedDigit()
+            }
+        }
+    }
+}
+
+private func callDurationLabel(_ call: ActiveCallState, now: Date) -> String? {
+    guard call.phase == .signalingReady,
+          let connectedAt = call.connectedAt,
+          let connectedDate = parseNotrusDate(connectedAt)
+    else {
+        return nil
+    }
+    let elapsed = max(0, Int(now.timeIntervalSince(connectedDate)))
+    let hours = elapsed / 3_600
+    let minutes = (elapsed % 3_600) / 60
+    let seconds = elapsed % 60
+    if hours > 0 {
+        return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+    }
+    return String(format: "%d:%02d", minutes, seconds)
+}
+
+private func parseNotrusDate(_ value: String) -> Date? {
+    let fractional = ISO8601DateFormatter()
+    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = fractional.date(from: value) {
+        return date
+    }
+    let standard = ISO8601DateFormatter()
+    standard.formatOptions = [.withInternetDateTime]
+    return standard.date(from: value)
 }
 
 struct MetadataChip: View {
@@ -1988,10 +2885,6 @@ struct ComposerBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(supported ? "Message composer" : "Protocol unavailable in native client")
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .foregroundStyle(.secondary)
-
             if !pendingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
@@ -2028,41 +2921,40 @@ struct ComposerBar: View {
                 Button {
                     chooseAttachments()
                 } label: {
-                    Image(systemName: "paperclip.circle.fill")
-                        .font(.system(size: 21, weight: .semibold))
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(width: 34, height: 34)
+                        .background(NotrusPalette.panelStrong.opacity(0.9), in: Circle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(supported && !isBusy ? NotrusPalette.ink : .secondary)
                 .disabled(!supported || isBusy)
 
                 TextField(
-                    supported ? "Write a message. The relay only sees ciphertext." : "Unsupported protocol in native Mac client",
+                    supported ? "Message" : "Unsupported protocol in native Mac client",
                     text: $text,
                     axis: .vertical
                 )
                 .lineLimit(1...5)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(NotrusPalette.panelStrong.opacity(0.94), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .disabled(!supported || isBusy)
 
                 Button {
                     send()
                 } label: {
-                    HStack {
-                        Image(systemName: "paperplane.fill")
-                        Text(isBusy ? "Sending..." : "Send")
-                    }
+                    Image(systemName: isBusy ? "hourglass" : "paperplane.fill")
+                        .frame(width: 34, height: 34)
                 }
-                .buttonStyle(PrimaryActionButtonStyle())
+                .buttonStyle(.borderedProminent)
+                .clipShape(Circle())
                 .disabled(!canSend || isBusy)
                 .keyboardShortcut(.return, modifiers: .command)
             }
         }
-        .padding(16)
-        .background(NotrusPalette.panelStrong, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
-        )
+        .padding(.top, 4)
     }
 }
 
@@ -2460,6 +3352,7 @@ struct AccountCenterSheet: View {
         case devices
         case relay
         case privacy
+        case calls
         case recovery
         case advanced
         case about
@@ -2473,6 +3366,7 @@ struct AccountCenterSheet: View {
             case .devices: return "Devices"
             case .relay: return "Relay"
             case .privacy: return "Privacy"
+            case .calls: return "Calls"
             case .recovery: return "Recovery"
             case .advanced: return "Advanced"
             case .about: return "About"
@@ -2501,10 +3395,16 @@ struct AccountCenterSheet: View {
     @State private var selectedSection: AccountCenterSection = .general
 
     var body: some View {
-        ZStack {
-            AppBackdrop()
+        GeometryReader { proxy in
+            let availableWidth = max(proxy.size.width - 32, 0)
+            let availableHeight = max(proxy.size.height - 32, 0)
+            let panelWidth = min(max(availableWidth, 540), 980)
+            let panelHeight = min(max(availableHeight, 440), 840)
 
-            GlassPanel(padding: 26) {
+            ZStack {
+                AppBackdrop()
+
+                GlassPanel(padding: 26) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         HStack(alignment: .top) {
@@ -2521,12 +3421,32 @@ struct AccountCenterSheet: View {
                             .buttonStyle(SecondaryActionButtonStyle())
                         }
 
-                        Picker("Section", selection: $selectedSection) {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 104), spacing: 8, alignment: .leading)],
+                            alignment: .leading,
+                            spacing: 8
+                        ) {
                             ForEach(AccountCenterSection.allCases) { section in
-                                Text(section.title).tag(section)
+                                Button {
+                                    NotrusHapticFeedback.perform(.alignment, enabled: model.hapticFeedbackEnabled)
+                                    selectedSection = section
+                                } label: {
+                                    Text(section.title)
+                                        .font(.system(size: 13, weight: selectedSection == section ? .semibold : .medium, design: .rounded))
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 7)
+                                        .padding(.horizontal, 10)
+                                        .background(
+                                            selectedSection == section ? NotrusPalette.accent.opacity(0.16) : NotrusPalette.panelStrong.opacity(0.55),
+                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        )
+                                        .foregroundStyle(selectedSection == section ? NotrusPalette.accent : NotrusPalette.ink)
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
-                        .pickerStyle(.segmented)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                         if selectedSection == .general {
                         VStack(alignment: .leading, spacing: 14) {
@@ -2690,6 +3610,143 @@ struct AccountCenterSheet: View {
                             Toggle("Lock vault when app moves to background", isOn: $lockOnBackground)
                                 .toggleStyle(.switch)
                                 .font(.subheadline)
+                        }
+                        .padding(18)
+                        .background(NotrusPalette.panelStrong, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        }
+
+                        if selectedSection == .calls {
+                        VStack(alignment: .leading, spacing: 14) {
+                            let callsHealth = model.relayHealthStatus?.calls
+                            let voiceAvailable = callsHealth?.voiceEnabled == true
+                            let signalingAvailable = callsHealth?.signalingEnabled == true
+                            let turnReady = callsHealth?.turnConfigured == true
+
+                            Text("Calls")
+                                .font(.title3.weight(.semibold))
+                            Text("Signed call signaling is available now; native voice media reports its status inside each call.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+
+                            HStack(spacing: 10) {
+                                MetadataChip(label: signalingAvailable ? "Signaling ready" : "No signaling")
+                                MetadataChip(label: voiceAvailable ? "Voice ready" : "Voice pending")
+                                MetadataChip(label: turnReady ? "TURN ready" : "No TURN")
+                            }
+
+                            inventoryRow(label: "Signaling protocol", value: callsHealth?.signalingProtocolVersion ?? "Unavailable", trailing: nil)
+                            inventoryRow(label: "Voice media", value: voiceAvailable ? "Enabled by relay" : "Not enabled", trailing: nil)
+                            inventoryRow(label: "Video media", value: callsHealth?.videoEnabled == true ? "Enabled by relay" : "Later", trailing: nil)
+                            inventoryRow(label: "STUN/TURN", value: "\(callsHealth?.stunConfigured == true ? "STUN" : "No STUN") / \(turnReady ? "TURN" : "No TURN")", trailing: callsHealth?.turnCredentialMode)
+                            inventoryRow(label: "Microphone", value: model.microphonePermissionStatus.capitalized, trailing: nil)
+
+                            if model.microphonePermissionStatus == "denied" {
+                                Button {
+                                    model.openMicrophonePrivacySettings()
+                                } label: {
+                                    Label("Open System Settings", systemImage: "gear")
+                                }
+                                .buttonStyle(SecondaryActionButtonStyle())
+                            }
+
+                            Divider()
+
+                            Toggle(isOn: Binding(
+                                get: { model.callsEnabled },
+                                set: { enabled in
+                                    NotrusHapticFeedback.perform(.alignment, enabled: model.hapticFeedbackEnabled)
+                                    model.callsEnabled = enabled
+                                    model.persistCallPreferences()
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Enable voice calls")
+                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(NotrusPalette.ink)
+                                    Text(voiceAvailable ? "Allows signed encrypted call offers, answer, decline, and hang-up state on this Mac." : "Waiting for the selected relay to advertise voice call support.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .disabled(!voiceAvailable)
+
+                            Toggle(isOn: Binding(
+                                get: { model.callsContactsOnly },
+                                set: { enabled in
+                                    NotrusHapticFeedback.perform(.alignment, enabled: model.hapticFeedbackEnabled)
+                                    model.callsContactsOnly = enabled
+                                    model.persistCallPreferences()
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Contacts only")
+                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(NotrusPalette.ink)
+                                    Text("Reject incoming call attempts from identities outside your contact list.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.switch)
+
+                            Toggle(isOn: Binding(
+                                get: { model.callsVerifiedOnly },
+                                set: { enabled in
+                                    NotrusHapticFeedback.perform(.alignment, enabled: model.hapticFeedbackEnabled)
+                                    model.callsVerifiedOnly = enabled
+                                    model.persistCallPreferences()
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Verified contacts only")
+                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(NotrusPalette.ink)
+                                    Text("Keep calls limited to contacts whose identity safety state you have verified.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.switch)
+
+                            Toggle(isOn: Binding(
+                                get: { model.callsForceTurnInPrivacyMode },
+                                set: { enabled in
+                                    NotrusHapticFeedback.perform(.alignment, enabled: model.hapticFeedbackEnabled)
+                                    model.callsForceTurnInPrivacyMode = enabled
+                                    model.persistCallPreferences()
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Force TURN in privacy mode")
+                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(NotrusPalette.ink)
+                                    Text(turnReady ? "Privacy mode will prefer relay-routed encrypted media instead of direct peer candidates." : "Configure TURN on the relay before privacy-mode call routing can be enforced.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .disabled(!turnReady)
+
+                            Toggle(isOn: Binding(
+                                get: { model.callRingtoneEnabled },
+                                set: { enabled in
+                                    NotrusHapticFeedback.perform(.alignment, enabled: model.hapticFeedbackEnabled)
+                                    model.callRingtoneEnabled = enabled
+                                    model.persistCallPreferences()
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Call ringtone")
+                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(NotrusPalette.ink)
+                                    Text(model.callRingtoneEnabled ? "Incoming calls use a louder ring cue. Outgoing calls use a quiet ringback beep." : "Call signaling remains visual only on this Mac.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.switch)
                         }
                         .padding(18)
                         .background(NotrusPalette.panelStrong, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -3206,8 +4263,13 @@ struct AccountCenterSheet: View {
                     }
                 }
             }
-            .frame(minWidth: 560, idealWidth: 900, minHeight: 720)
-            .padding(20)
+                .frame(width: panelWidth, height: panelHeight)
+                .padding(16)
+            }
+        }
+        .frame(minWidth: 620, idealWidth: 880, minHeight: 520, idealHeight: 720)
+        .onAppear {
+            model.refreshMicrophonePermissionStatus()
         }
         .fileExporter(
             isPresented: $exportPickerPresented,

@@ -2,6 +2,103 @@
 
 ## Unreleased
 
+## v0.3.4-beta5 Refresh 3
+
+Release date: 2026-05-25
+
+This pre-release refresh publishes the current beta branch with dependency
+bump PRs applied, refreshed Android/macOS artifacts, large encrypted attachment
+work, faster sync/polish work, and the current experimental call surfaces.
+
+### Main changes in this refresh
+
+- Added chunked encrypted attachment transport and client handling for files up
+  to 1 GB per attachment on the current native path. Background download and
+  notification-triggered sync paths are improved, but still depend on Android
+  and macOS background-execution limits.
+- Improved normal-mode sync responsiveness with event-triggered sync, shorter
+  call-sensitive debounce, foreground polling fallback, and background security
+  refresh throttling so messages and call-state changes surface sooner.
+- Added Android and macOS call surfaces: calls tab/history, full call screen,
+  compact call pill, incoming/outgoing/ongoing call notifications, Android
+  restricted lock-screen call Activity, foreground microphone call service,
+  ringtone/ringback work, missed/ended/failed call entries, microphone
+  permission UI, and call diagnostics.
+- Added authenticated opaque call signaling, signed media descriptions,
+  authenticated ICE/STUN/TURN discovery, TURN-only privacy-mode metadata, and
+  RingRTC-based native media integration experiments.
+- Added defensive Android call-audio lifecycle handling: native callback call-id
+  binding, stale callback rejection, media-start timeout cleanup, route retry
+  while RingRTC settles, and cancellation of stale mute/audio retry jobs.
+- Improved Android UI/performance around bottom navigation, chat entry
+  animation, search/composer styling, call overlay placement, and message-list
+  scroll behavior.
+- Added macOS call UI and notification polish, conversation info surfaces, and
+  RingRTC desktop helper packaging.
+- Separated account recovery from encrypted chat backup handling and hardened
+  local history/cache behavior around imported/restored histories.
+- Applied dependency bump PRs for GitHub Actions, Gradle wrapper, AndroidX test
+  libraries, AndroidX core, Signal libraries, Rust `rand`, and Rust
+  `serde_json`.
+
+### Conservative call status
+
+Calls are included for tester visibility, but they are **experimental** and
+should not be marketed or relied on as stable voice communication yet.
+
+- Do not describe calls as stable, production-ready, or emergency-ready.
+- Do not rely on calls on POCO/Xiaomi/Redmi HyperOS or Android 16 firmware.
+  Those devices have shown native WebRTC/RingRTC crashes or audio-stack
+  failures; current builds may block or fail calls defensively there.
+- Background incoming calls depend on the app process, foreground service or
+  worker state, OS battery policy, notification permission, relay availability,
+  and network conditions. They are not guaranteed after force-stop, OS kill,
+  long idle, reboot without reopening Notrus, or aggressive OEM battery policy.
+- Audio routing, microphone capture, ringtone/ringback state, connected timers,
+  ghost-call cleanup, and cross-platform Android/macOS media still require more
+  physical-device burn-in before release-quality claims.
+- TURN is still required for many real networks, and call timing/routing
+  metadata may be visible to the relay or TURN operator.
+- Video calls and group calls remain out of scope.
+
+### Refreshed artifacts
+
+- macOS:
+  - `dist/Notrus.app`
+  - `dist/Notrus.zip`
+  - `dist/Notrus-0.3.4-beta5.zip`
+  - `dist/Notrus-macOS-0.3.4-beta5-refresh3.zip`
+- Android:
+  - `dist/android/Notrus-debug.apk`
+  - `dist/android/Notrus-release.apk`
+  - `dist/android/Notrus-0.3.4-beta5-debug.apk`
+  - `dist/android/Notrus-0.3.4-beta5-release.apk`
+
+### Validation snapshot
+
+- `cargo build`
+- `zsh scripts/build-protocol-core.sh`
+- `source ../../../scripts/swift-env.sh && swift build`
+- `./gradlew :app:testDebugUnitTest`
+- `./gradlew lintDebug`
+- `node scripts/test-security-suite.mjs`
+- `node scripts/test-native-voice-calls.mjs`
+- `node scripts/test-call-signaling.mjs`
+- `node scripts/test-calls-complete-gate.mjs`
+- `zsh scripts/package-android-app.sh`
+- `zsh scripts/package-mac-app.sh`
+- Android release APK v2 signature verification
+- macOS deep codesign verification
+- `git diff --check`
+
+### Checksums
+
+- `Notrus-0.3.4-beta5-release.apk`: `630eca2adda7a6843c4701b26364e708a6c8054143b630eabdcd445c49485fd8`
+- `Notrus-0.3.4-beta5-debug.apk`: `22701185ff15fcccd647049c6655a7b254528cfb02cc0f037d9fae09ac0f5743`
+- `Notrus-macOS-0.3.4-beta5-refresh3.zip`: `cf51757b872d56189a8400fec87c4ba76c8af503a44167b8620ebf538cbe48d2`
+
+### Earlier beta notes carried forward
+
 - Added a stable-release polish gate covering Android/macOS performance, animation, UI, UX, loading, and perceived-quality requirements before stable.
 - Added configurable subtle haptic feedback on Android and macOS for sends, message actions, archive/delete/mute, privacy/read-receipt toggles, export/import success, and important warnings.
 - Improved Android chat performance by moving sync thread materialization off the UI thread, keeping message lazy-list rows keyed/content-typed, memoizing local search highlighting, and removing full content-size animation from message bubbles to reduce keyboard/list jitter.

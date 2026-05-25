@@ -220,6 +220,7 @@ Current native-client boundary:
 - Message info includes exact sent, delivered, and read timestamps where available. Read receipts are separately controlled for sending read confirmations to others and for showing read confirmations received from others.
 - Android and macOS include an optional Haptic feedback setting for subtle local confirmation of sends, message actions, archive/delete/mute, privacy/read-receipt toggles, export/import success, and important warnings. Haptics are never the only state indicator.
 - Local message search and cross-device message edit/delete remain stable-track features. Search must stay local-only, and edit/delete must use authenticated tombstone/edited events rather than silently rewriting history.
+- One-to-one voice calls are present only as an experimental tester feature. Current builds include authenticated opaque call signaling, call UI, call history, microphone permission handling, local notifications, Android lock-screen call surfaces, Android foreground call service support, and RingRTC/native media experiments, but calls should not be treated as stable or emergency-ready. POCO/Xiaomi/Redmi HyperOS or Android 16 firmware is specifically not recommended for call testing unless diagnostics allow it, because native WebRTC/RingRTC audio paths have crashed or failed on that firmware.
 
 ## Recovery And Chat Backup
 
@@ -250,6 +251,7 @@ Boundary:
 - Android notifications now have notification channels, WorkManager fallback sync, boot/package rescheduling, tap-to-thread routing, dedupe by message id, and an optional reliable foreground background listener. Real devices can still delay or stop delivery under OEM battery policy, denied notification permission, data saver, or force-stop conditions, so this area still needs broader device burn-in before stable.
 - macOS notifications are local app notifications only; APNs/third-party push is not used. Delivery can still depend on app sync, macOS notification permission, sleep, and relay availability. Notrus keeps running after the last Mac window is closed, but notifications are not expected after a full Quit/Command-Q.
 - Account recovery and chat backup are now separate features. Full cross-platform restored-history behavior should still be tested carefully before relying on it for irreplaceable archives.
+- Calls are experimental. Background incoming calls, lock-screen call UI containment, audio routing, ringtone/ringback state, connected timers, ghost-call cleanup, and cross-platform Android/macOS media still need physical-device burn-in. On POCO/Xiaomi/Redmi HyperOS or Android 16 firmware, call support may be blocked or fail defensively because native audio paths have shown crashes.
 - Local message search is not advertised as complete in this beta. When implemented, it must search only local decrypted history and must not contact the relay.
 - Delete-for-everyone and message edit are not advertised as complete in this beta. Local single-message deletion is local-only; cross-device history mutation needs authenticated protocol events and tombstones.
 

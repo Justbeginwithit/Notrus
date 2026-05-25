@@ -14,6 +14,9 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.notrus.android.BuildConfig
+import com.notrus.android.model.ActiveCallState
+import com.notrus.android.model.CallDirection
+import com.notrus.android.model.CallPhase
 import com.notrus.android.model.ConversationThreadRecord
 import com.notrus.android.model.LocalIdentity
 import com.notrus.android.model.MessageCachePolicy
@@ -85,6 +88,7 @@ class NotrusBackgroundSyncWorker(
             )
 
             val threadNotifications = mutableListOf<ThreadNotificationPayload>()
+            val callNotifications = mutableListOf<Pair<String, ActiveCallState>>()
             val updatedRecordById = mutableMapOf<String, StoredIdentityRecord>()
             var failedIdentities = 0
             val shouldNotifyNow = shouldPostNotifications()
@@ -132,6 +136,7 @@ class NotrusBackgroundSyncWorker(
                         relayThreads = sync.threads,
                     )
                     val seenIds = NotrusNotificationPrefs.loadSeenMessageIds(appContext, mergedIdentity.id)
+                    val seenCallIds = NotrusNotificationPrefs.loadSeenCallIds(appContext, mergedIdentity.id)
                     val primed = NotrusNotificationPrefs.isIdentityNotificationPrimed(appContext, mergedIdentity.id)
                     if (!primed) {
                         sync.threads.asSequence()
@@ -139,7 +144,13 @@ class NotrusBackgroundSyncWorker(
                             .filter { it.senderId != mergedIdentity.id }
                             .mapNotNull { it.id.trim().takeIf(String::isNotBlank) }
                             .forEach { seenIds.add(it) }
+                        sync.threads.asSequence()
+                            .flatMap { it.callSignals.asSequence() }
+                            .filter { it.senderId != mergedIdentity.id }
+                            .mapNotNull { it.callId.trim().takeIf(String::isNotBlank) }
+                            .forEach { seenCallIds.add(it) }
                         NotrusNotificationPrefs.saveSeenMessageIds(appContext, mergedIdentity.id, seenIds)
+                        NotrusNotificationPrefs.saveSeenCallIds(appContext, mergedIdentity.id, seenCallIds)
                         NotrusNotificationPrefs.markIdentityNotificationPrimed(appContext, mergedIdentity.id)
                         updatedRecordById[mergedIdentity.id] = updatedRecord
                         return@runCatching
@@ -155,6 +166,40 @@ class NotrusBackgroundSyncWorker(
                         if (localThreadRecord?.mutedAt != null) {
                             return@forEach
                         }
+                        thread.callSignals
+                            .groupBy { it.callId }
+                            .values
+                            .mapNotNull { signalsForCall -> signalsForCall.maxByOrNull { it.createdAt } }
+                            .filter { it.kind == "call-offer" }
+                            .filter { it.senderId != mergedIdentity.id }
+                            .filterNot { seenCallIds.contains(it.callId) }
+                            .filterNot { signal ->
+                                runCatching { Instant.parse(signal.createdAt) }
+                                    .getOrNull()
+                                    ?.let { Instant.now().minusSeconds(45).isAfter(it) }
+                                    ?: false
+                            }
+                            .sortedBy { it.createdAt }
+                            .lastOrNull()
+                            ?.let { signal ->
+                                val remote = usersById[signal.senderId]
+                                val remoteName = remote?.displayName?.ifBlank { remote.username }
+                                    ?: remote?.username
+                                    ?: "Notrus call"
+                                callNotifications += mergedIdentity.id to ActiveCallState(
+                                    callId = signal.callId,
+                                    threadId = thread.id,
+                                    remoteUserId = signal.senderId,
+                                    remoteName = remoteName,
+                                    direction = CallDirection.Incoming,
+                                    phase = CallPhase.Incoming,
+                                    startedAt = signal.createdAt,
+                                    updatedAt = signal.createdAt,
+                                    mediaStatus = "Incoming encrypted voice call.",
+                                    routingStatus = "Incoming encrypted call offer.",
+                                )
+                                seenCallIds.add(signal.callId)
+                            }
                         val incoming = thread.messages
                             .filter { it.senderId != mergedIdentity.id }
                             .filter { it.id.isNotBlank() }
@@ -200,6 +245,7 @@ class NotrusBackgroundSyncWorker(
                     }
 
                     NotrusNotificationPrefs.saveSeenMessageIds(appContext, mergedIdentity.id, seenIds)
+                    NotrusNotificationPrefs.saveSeenCallIds(appContext, mergedIdentity.id, seenCallIds)
                     updatedRecordById[mergedIdentity.id] = updatedRecord.copy(identity = mergedIdentity)
                 }.onFailure {
                     failedIdentities += 1
@@ -212,6 +258,16 @@ class NotrusBackgroundSyncWorker(
             )
 
             if (shouldNotifyNow) {
+                callNotifications.forEach { (identityId, call) ->
+                    NotrusNotificationCenter.postCallNotification(
+                        context = appContext,
+                        settings = notificationPrefs,
+                        privacyModeEnabled = privacyModeEnabled,
+                        identityId = identityId,
+                        call = call,
+                        allowFullScreenIntent = true,
+                    )
+                }
                 threadNotifications.forEach { payload ->
                     val posted = NotrusNotificationCenter.postThreadNotification(
                         context = appContext,

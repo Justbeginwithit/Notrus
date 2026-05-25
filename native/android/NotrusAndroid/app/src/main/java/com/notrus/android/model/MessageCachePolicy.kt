@@ -1,5 +1,7 @@
 package com.notrus.android.model
 
+import java.time.Instant
+
 object MessageCachePolicy {
     const val STATUS_CIPHERTEXT_STORED = "ciphertext-stored"
 
@@ -11,6 +13,42 @@ object MessageCachePolicy {
 
     fun canSkipLocalDecrypt(cached: CachedMessageState?): Boolean =
         localStateQuality(cached) >= 2
+
+    fun shouldDisplayAfterLocalHistoryDelete(
+        record: ConversationThreadRecord?,
+        message: RelayMessage,
+        cached: CachedMessageState?,
+    ): Boolean {
+        if (message.editOf != null) {
+            return false
+        }
+        if (cached?.hidden == true) {
+            return false
+        }
+        return shouldProcessAfterLocalHistoryDelete(record, message)
+    }
+
+    fun shouldProcessAfterLocalHistoryDelete(
+        record: ConversationThreadRecord?,
+        message: RelayMessage,
+    ): Boolean {
+        val purgedAt = record?.purgedAt ?: return true
+        return !isoTimestampAtOrBefore(message.createdAt, purgedAt)
+    }
+
+    fun shouldRequireCacheForProcessedMessage(
+        record: ConversationThreadRecord?,
+        message: RelayMessage,
+        cached: CachedMessageState?,
+    ): Boolean =
+        shouldProcessAfterLocalHistoryDelete(record, message) && !canSkipLocalDecrypt(cached)
+
+    fun shouldListAfterLocalHistoryDelete(
+        record: ConversationThreadRecord?,
+        visibleMessageCount: Int,
+        isSelected: Boolean,
+    ): Boolean =
+        record?.purgedAt == null || visibleMessageCount > 0 || isSelected
 
     fun attachRelayEnvelope(
         cached: CachedMessageState,
@@ -66,6 +104,14 @@ object MessageCachePolicy {
             return incoming
         }
         val mergedCache = linkedMapOf<String, CachedMessageState>()
+        val mergedCallHistory = linkedMapOf<String, CachedCallState>()
+        existing.callHistory.forEach { (callId, cached) ->
+            mergedCallHistory[callId] = cached
+        }
+        incoming.callHistory.forEach { (callId, cached) ->
+            val existingCall = mergedCallHistory[callId]
+            mergedCallHistory[callId] = if (existingCall == null || existingCall.createdAt <= cached.createdAt) cached else existingCall
+        }
         existing.messageCache.forEach { (messageId, cached) ->
             mergedCache[messageId] = cached
         }
@@ -76,6 +122,7 @@ object MessageCachePolicy {
             hiddenAt = incoming.hiddenAt,
             localTitle = incoming.localTitle ?: existing.localTitle,
             mutedAt = incoming.mutedAt,
+            callHistory = mergedCallHistory,
             messageCache = mergedCache,
             purgedAt = incoming.purgedAt,
         )
@@ -112,5 +159,48 @@ object MessageCachePolicy {
             return 1
         }
         return 0
+    }
+
+    private fun isoTimestampAtOrBefore(left: String, right: String): Boolean {
+        val leftInstant = runCatching { Instant.parse(left) }.getOrNull()
+        val rightInstant = runCatching { Instant.parse(right) }.getOrNull()
+        if (leftInstant == null || rightInstant == null) {
+            return left <= right
+        }
+        return !leftInstant.isAfter(rightInstant)
+    }
+}
+
+object SignalStateMergePolicy {
+    fun restoredIdentityForChatBackup(
+        current: LocalIdentity,
+        backup: ChatBackupIdentitySnapshot,
+    ): LocalIdentity =
+        current.copy(
+            standardsSignalReady = current.standardsSignalReady ||
+                current.standardsSignalState != null ||
+                backup.standardsSignalState != null,
+            standardsSignalBundle = current.standardsSignalBundle ?: backup.standardsSignalBundle,
+            standardsSignalState = mergeSignalStates(
+                current = current.standardsSignalState,
+                backup = backup.standardsSignalState,
+            ),
+        )
+
+    fun mergeSignalStates(
+        current: SignalProtocolState?,
+        backup: SignalProtocolState?,
+    ): SignalProtocolState? {
+        if (current == null) {
+            return backup
+        }
+        if (backup == null) {
+            return current
+        }
+        return current.copy(
+            knownIdentities = backup.knownIdentities + current.knownIdentities,
+            senderKeys = backup.senderKeys + current.senderKeys,
+            sessions = backup.sessions + current.sessions,
+        )
     }
 }

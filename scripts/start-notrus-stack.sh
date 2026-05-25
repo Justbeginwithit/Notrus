@@ -1,6 +1,9 @@
 #!/bin/zsh
 set -euo pipefail
 
+DEFAULT_NOTRUS_STACK_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+export PATH="${NOTRUS_STACK_PATH:-$DEFAULT_NOTRUS_STACK_PATH}"
+
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ENV_FILE="${NOTRUS_STACK_ENV_FILE:-$ROOT_DIR/.notrus-local.env}"
 RUN_DIR="${NOTRUS_STACK_RUN_DIR:-$ROOT_DIR/.notrus-stack}"
@@ -20,6 +23,11 @@ CLOUDFLARED_CONFIG="${CLOUDFLARED_CONFIG:-$HOME/.cloudflared/config.yml}"
 NOTRUS_DATA_DIR="${NOTRUS_DATA_DIR:-$ROOT_DIR/data}"
 NOTRUS_SECRET_DIR="${NOTRUS_SECRET_DIR:-$ROOT_DIR/.secrets}"
 WITNESS_DATA_DIR="${WITNESS_DATA_DIR:-$ROOT_DIR/data}"
+RELAY_PUBLIC_HOST="${RELAY_PUBLIC_ORIGIN#*://}"
+RELAY_PUBLIC_HOST="${RELAY_PUBLIC_HOST%%/*}"
+RELAY_PUBLIC_HOST="${RELAY_PUBLIC_HOST%%:*}"
+DEFAULT_CALL_STUN_URLS="${DEFAULT_CALL_STUN_URLS:-stun:stun.l.google.com:19302}"
+DEFAULT_CALL_TURN_URLS="${DEFAULT_CALL_TURN_URLS:-turn:$RELAY_PUBLIC_HOST:3478?transport=tcp,turns:$RELAY_PUBLIC_HOST:5349?transport=tcp}"
 
 COMMAND="${1:-start}"
 
@@ -41,6 +49,7 @@ NOTRUS_ADMIN_API_TOKEN=$(random_token)
 WITNESS_ADMIN_TOKEN=$(random_token)
 RATE_LIMIT_HMAC_KEY=$(random_token)
 POW_HMAC_KEY=$(random_token)
+NOTRUS_TURN_SHARED_SECRET=$(random_token)
 EOF
   chmod 600 "$ENV_FILE"
   echo "Created $ENV_FILE with local admin/witness tokens."
@@ -51,6 +60,11 @@ load_env() {
   set -a
   source "$ENV_FILE"
   set +a
+  if [[ -z "${NOTRUS_TURN_SHARED_SECRET:-}" ]]; then
+    NOTRUS_TURN_SHARED_SECRET="$(random_token)"
+    printf "\nNOTRUS_TURN_SHARED_SECRET=%s\n" "$NOTRUS_TURN_SHARED_SECRET" >>"$ENV_FILE"
+    export NOTRUS_TURN_SHARED_SECRET
+  fi
 }
 
 pid_alive() {
@@ -162,6 +176,12 @@ start_stack() {
       NOTRUS_PROTOCOL_POLICY=require-standards \
       NOTRUS_ENABLE_DEVELOPMENT_COMPAT_ROUTES=false \
       NOTRUS_ENABLE_LEGACY_API=false \
+      NOTRUS_ENABLE_CALL_SIGNALING="${NOTRUS_ENABLE_CALL_SIGNALING:-true}" \
+      NOTRUS_ENABLE_VOICE_CALLS="${NOTRUS_ENABLE_VOICE_CALLS:-true}" \
+      NOTRUS_ENABLE_VIDEO_CALLS="${NOTRUS_ENABLE_VIDEO_CALLS:-false}" \
+      NOTRUS_STUN_URLS="${NOTRUS_STUN_URLS:-$DEFAULT_CALL_STUN_URLS}" \
+      NOTRUS_TURN_URLS="${NOTRUS_TURN_URLS:-$DEFAULT_CALL_TURN_URLS}" \
+      NOTRUS_TURN_SHARED_SECRET="$NOTRUS_TURN_SHARED_SECRET" \
       NOTRUS_ENABLE_ADMIN_API=true \
       NOTRUS_ADMIN_API_TOKEN="$NOTRUS_ADMIN_API_TOKEN" \
       RATE_LIMIT_HMAC_KEY="$RATE_LIMIT_HMAC_KEY" \
@@ -224,6 +244,55 @@ health_stack() {
   wait_for_url "Public witness head" "$WITNESS_PUBLIC_ORIGIN/api/witness/head?relayOrigin=$RELAY_PUBLIC_ORIGIN" 40
 }
 
+foreground_service() {
+  local service="${1:-}"
+  load_env
+
+  case "$service" in
+    attestation)
+      exec env ATTESTATION_HOST="$ATTESTATION_HOST" ATTESTATION_PORT="$ATTESTATION_PORT" \
+        node "$ROOT_DIR/attestation.js"
+      ;;
+    relay)
+      exec env HOST="$RELAY_HOST" PORT="$RELAY_PORT" CLIENT_ORIGIN="*" TRUST_PROXY=true \
+        NOTRUS_DATA_DIR="$NOTRUS_DATA_DIR" \
+        NOTRUS_SECRET_DIR="$NOTRUS_SECRET_DIR" \
+        NOTRUS_ATTESTATION_ORIGIN="http://$ATTESTATION_HOST:$ATTESTATION_PORT" \
+        NOTRUS_REQUIRE_ANDROID_ATTESTATION="${NOTRUS_REQUIRE_ANDROID_ATTESTATION:-false}" \
+        NOTRUS_REQUIRE_ANDROID_PLAY_INTEGRITY="${NOTRUS_REQUIRE_ANDROID_PLAY_INTEGRITY:-false}" \
+        NOTRUS_REQUIRE_APPLE_DEVICECHECK="${NOTRUS_REQUIRE_APPLE_DEVICECHECK:-false}" \
+        NOTRUS_PROTOCOL_POLICY=require-standards \
+        NOTRUS_ENABLE_DEVELOPMENT_COMPAT_ROUTES=false \
+        NOTRUS_ENABLE_LEGACY_API=false \
+        NOTRUS_ENABLE_CALL_SIGNALING="${NOTRUS_ENABLE_CALL_SIGNALING:-true}" \
+        NOTRUS_ENABLE_VOICE_CALLS="${NOTRUS_ENABLE_VOICE_CALLS:-true}" \
+        NOTRUS_ENABLE_VIDEO_CALLS="${NOTRUS_ENABLE_VIDEO_CALLS:-false}" \
+        NOTRUS_STUN_URLS="${NOTRUS_STUN_URLS:-$DEFAULT_CALL_STUN_URLS}" \
+        NOTRUS_TURN_URLS="${NOTRUS_TURN_URLS:-$DEFAULT_CALL_TURN_URLS}" \
+        NOTRUS_TURN_SHARED_SECRET="$NOTRUS_TURN_SHARED_SECRET" \
+        NOTRUS_ENABLE_ADMIN_API=true \
+        NOTRUS_ADMIN_API_TOKEN="$NOTRUS_ADMIN_API_TOKEN" \
+        RATE_LIMIT_HMAC_KEY="$RATE_LIMIT_HMAC_KEY" \
+        POW_HMAC_KEY="$POW_HMAC_KEY" \
+        node "$ROOT_DIR/server.js"
+      ;;
+    witness)
+      exec env WITNESS_HOST="$WITNESS_HOST" WITNESS_PORT="$WITNESS_PORT" \
+        WITNESS_DATA_DIR="$WITNESS_DATA_DIR" \
+        WITNESS_ADMIN_TOKEN="$WITNESS_ADMIN_TOKEN" \
+        RELAY_ORIGINS="$RELAY_PUBLIC_ORIGIN" \
+        node "$ROOT_DIR/witness.js"
+      ;;
+    cloudflared)
+      exec cloudflared tunnel --config "$CLOUDFLARED_CONFIG" run
+      ;;
+    *)
+      echo "Usage: $0 foreground [attestation|relay|witness|cloudflared]" >&2
+      exit 2
+      ;;
+  esac
+}
+
 case "$COMMAND" in
   start)
     start_stack
@@ -241,8 +310,11 @@ case "$COMMAND" in
   health)
     health_stack
     ;;
+  foreground)
+    foreground_service "${2:-}"
+    ;;
   *)
-    echo "Usage: $0 [start|stop|restart|status|health]" >&2
+    echo "Usage: $0 [start|stop|restart|status|health|foreground]" >&2
     exit 2
     ;;
 esac

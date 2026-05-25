@@ -15,6 +15,10 @@ import com.notrus.android.model.Jwk
 import com.notrus.android.model.LocalIdentity
 import com.notrus.android.model.PublicMlsKeyPackage
 import com.notrus.android.model.RelayAbuseControls
+import com.notrus.android.model.RelayCallsHealth
+import com.notrus.android.model.RelayCallSignal
+import com.notrus.android.model.RelayIceServer
+import com.notrus.android.model.RelayIceServerConfig
 import com.notrus.android.model.RelayMlsBootstrap
 import com.notrus.android.model.RelayMlsWelcomeEnvelope
 import com.notrus.android.model.RelayDeviceEvent
@@ -69,6 +73,23 @@ class RelayClient(
                 powDifficultyBits = json.optJSONObject("abuseControls")?.optInt("powDifficultyBits"),
                 powRequiredForRemoteUntrustedClients = json.optJSONObject("abuseControls")?.optBoolean("powRequiredForRemoteUntrustedClients"),
             ),
+            calls = json.optJSONObject("calls")?.let { calls ->
+                RelayCallsHealth(
+                    enabled = calls.takeIf { it.has("enabled") && !it.isNull("enabled") }?.optBoolean("enabled"),
+                    iceServerEndpoint = nullableString(calls, "iceServerEndpoint"),
+                    maxDurationMs = nullableLong(calls, "maxDurationMs"),
+                    maxSignalPayloadBytes = nullableLong(calls, "maxSignalPayloadBytes"),
+                    retentionMs = nullableLong(calls, "retentionMs"),
+                    signalingEnabled = calls.takeIf { it.has("signalingEnabled") && !it.isNull("signalingEnabled") }?.optBoolean("signalingEnabled"),
+                    signalingProtocolVersion = nullableString(calls, "signalingProtocolVersion"),
+                    stunConfigured = calls.takeIf { it.has("stunConfigured") && !it.isNull("stunConfigured") }?.optBoolean("stunConfigured"),
+                    turnConfigured = calls.takeIf { it.has("turnConfigured") && !it.isNull("turnConfigured") }?.optBoolean("turnConfigured"),
+                    turnCredentialMode = nullableString(calls, "turnCredentialMode"),
+                    turnCredentialTtlMs = nullableLong(calls, "turnCredentialTtlMs"),
+                    videoEnabled = calls.takeIf { it.has("videoEnabled") && !it.isNull("videoEnabled") }?.optBoolean("videoEnabled"),
+                    voiceEnabled = calls.takeIf { it.has("voiceEnabled") && !it.isNull("voiceEnabled") }?.optBoolean("voiceEnabled"),
+                )
+            },
             androidKeyAttestationRequired = json.optJSONObject("attestation")?.optBoolean("androidKeyAttestationRequired"),
             androidPlayIntegrityRequired = json.optJSONObject("attestation")?.optBoolean("androidPlayIntegrityRequired"),
             appleDeviceCheckRequired = json.optJSONObject("attestation")?.optBoolean("appleDeviceCheckRequired"),
@@ -81,6 +102,21 @@ class RelayClient(
             transportLabel = json.optJSONObject("transport")?.optString("tls", "unknown") ?: "unknown",
             users = json.optInt("users", 0),
             threads = json.optInt("threads", 0),
+        )
+    }
+
+    suspend fun callIceServers(forceTurn: Boolean = false): RelayIceServerConfig = withContext(Dispatchers.IO) {
+        val path = if (forceTurn) "/api/calls/ice-servers?routing=turn-only" else "/api/calls/ice-servers"
+        val json = request(path, authorizationToken = requireSessionToken())
+        RelayIceServerConfig(
+            ok = json.optBoolean("ok", false),
+            expiresAt = nullableString(json, "expiresAt"),
+            iceServers = parseIceServers(json.optJSONArray("iceServers")),
+            routingMode = nullableString(json, "routingMode"),
+            stunConfigured = json.takeIf { it.has("stunConfigured") && !it.isNull("stunConfigured") }?.optBoolean("stunConfigured"),
+            turnConfigured = json.takeIf { it.has("turnConfigured") && !it.isNull("turnConfigured") }?.optBoolean("turnConfigured"),
+            turnCredentialMode = nullableString(json, "turnCredentialMode"),
+            turnCredentialTtlMs = nullableLong(json, "turnCredentialTtlMs"),
         )
     }
 
@@ -320,6 +356,26 @@ class RelayClient(
         response.optBoolean("ok", false)
     }
 
+    suspend fun postCallSignal(
+        mailboxHandle: String,
+        deliveryCapability: String,
+        signal: RelayCallSignal,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val response = request(
+            "/api/mailboxes/$mailboxHandle/call-signals",
+            method = "POST",
+            authorizationToken = deliveryCapability,
+            body = JSONObject()
+                .put("callId", signal.callId)
+                .put("createdAt", signal.createdAt)
+                .put("encryptedPayload", signal.encryptedPayload)
+                .put("eventId", signal.eventId)
+                .put("kind", signal.kind)
+                .put("signature", signal.signature),
+        )
+        response.optBoolean("ok", false)
+    }
+
     suspend fun reportAbuse(
         reporterId: String,
         targetUserId: String,
@@ -512,7 +568,10 @@ class RelayClient(
         response.optBoolean("ok", false)
     }
 
-    suspend fun streamEvents(onSync: (reason: String?, threadId: String?) -> Unit) = withContext(Dispatchers.IO) {
+    suspend fun streamEvents(
+        onConnected: () -> Unit = {},
+        onSync: (reason: String?, threadId: String?) -> Unit,
+    ) = withContext(Dispatchers.IO) {
         val connection = URL(resolve("/api/events")).openConnection() as HttpURLConnection
         connection.requestMethod = "GET"
         connection.connectTimeout = 10_000
@@ -528,6 +587,7 @@ class RelayClient(
                 decodePayload(payload).optString("error", "Relay returned HTTP $status"),
             )
         }
+        onConnected()
 
         var currentEvent: String? = null
         val dataLines = mutableListOf<String>()
@@ -589,6 +649,31 @@ class RelayClient(
             safeArray.optJSONObject(index)?.let { users += parseUser(it) }
         }
         return users
+    }
+
+    private fun parseIceServers(array: JSONArray?): List<RelayIceServer> {
+        val servers = mutableListOf<RelayIceServer>()
+        val safeArray = array ?: JSONArray()
+        for (index in 0 until safeArray.length()) {
+            val json = safeArray.optJSONObject(index) ?: continue
+            val urls = when (val rawUrls = json.opt("urls")) {
+                is JSONArray -> buildList {
+                    for (urlIndex in 0 until rawUrls.length()) {
+                        rawUrls.optString(urlIndex).takeIf { it.isNotBlank() }?.let(::add)
+                    }
+                }
+                is String -> listOf(rawUrls).filter { it.isNotBlank() }
+                else -> emptyList()
+            }
+            if (urls.isEmpty()) continue
+            servers += RelayIceServer(
+                urls = urls,
+                username = nullableString(json, "username"),
+                credential = nullableString(json, "credential"),
+                credentialType = nullableString(json, "credentialType"),
+            )
+        }
+        return servers
     }
 
     private fun parseUser(json: JSONObject): RelayUser =
@@ -667,10 +752,27 @@ class RelayClient(
                     )
                 }
             }
+            val callSignals = mutableListOf<RelayCallSignal>()
+            val callSignalArray = json.optJSONArray("callSignals") ?: JSONArray()
+            for (signalIndex in 0 until callSignalArray.length()) {
+                callSignalArray.optJSONObject(signalIndex)?.let { signalJson ->
+                    callSignals += RelayCallSignal(
+                        callId = signalJson.optString("callId"),
+                        createdAt = signalJson.optString("createdAt"),
+                        encryptedPayload = signalJson.optString("encryptedPayload"),
+                        eventId = signalJson.optString("eventId"),
+                        kind = signalJson.optString("kind"),
+                        senderId = signalJson.optString("senderId"),
+                        signature = signalJson.optString("signature"),
+                        threadId = signalJson.optString("threadId"),
+                    )
+                }
+            }
 
             val lastActivity = buildList {
                 add(json.optString("createdAt"))
                 messages.forEach { add(it.createdAt) }
+                callSignals.forEach { add(it.createdAt) }
             }.filter { it.isNotBlank() }.maxOrNull() ?: json.optString("createdAt", Instant.now().toString())
 
             threads += RelayThread(
@@ -686,6 +788,7 @@ class RelayClient(
                 createdBy = json.optString("createdBy"),
                 participantIds = participants,
                 attachmentCount = (json.optJSONArray("attachments") ?: JSONArray()).length(),
+                callSignals = callSignals.sortedBy { it.createdAt },
                 messages = messages.sortedBy { it.createdAt },
                 deliveryReceipts = deliveryReceipts,
                 readReceipts = readReceipts,
@@ -825,6 +928,13 @@ class RelayClient(
             null
         } else {
             sanitizeOptionalString(json.opt(key))
+        }
+
+    private fun nullableLong(json: JSONObject, key: String): Long? =
+        if (!json.has(key) || json.isNull(key)) {
+            null
+        } else {
+            json.optLong(key)
         }
 
     private fun sanitizeOptionalString(value: Any?): String? {

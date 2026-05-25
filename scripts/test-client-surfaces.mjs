@@ -53,6 +53,8 @@ async function main() {
   }
 
   const androidFiles = (await listFiles(androidSourceRoot).catch(() => [])).filter((file) => file.endsWith(".kt"));
+  const androidMainActivity = await readFile(path.join(androidSourceRoot, "com", "notrus", "android", "MainActivity.kt"), "utf8").catch(() => "");
+  const androidViewModel = await readFile(path.join(androidSourceRoot, "com", "notrus", "android", "ui", "NotrusViewModel.kt"), "utf8").catch(() => "");
   for (const file of androidFiles) {
     const contents = await readFile(file, "utf8");
     for (const rule of forbiddenPatterns) {
@@ -71,6 +73,25 @@ async function main() {
   }
   if (/android:exported="true"/.test(androidManifest) && !androidManifest.includes("android.intent.category.LAUNCHER")) {
     violations.push("AndroidManifest.xml exports non-launcher surfaces.");
+  }
+  if (!androidMainActivity.includes("enforceLockedDevicePrivacy") || !androidMainActivity.includes("isKeyguardLocked") || !androidMainActivity.includes("lockForDeviceLock()")) {
+    violations.push("Android MainActivity does not enforce device-lock privacy before exposing plaintext UI.");
+  }
+  const mainActivityAddFlagBlocks = androidMainActivity.match(/window\.addFlags\([\s\S]*?\)/g) ?? [];
+  if (
+    /setShowWhenLocked\(true\)|setTurnScreenOn\(true\)/.test(androidMainActivity) ||
+    mainActivityAddFlagBlocks.some((block) => /FLAG_SHOW_WHEN_LOCKED|FLAG_TURN_SCREEN_ON/.test(block))
+  ) {
+    violations.push("Android MainActivity must never be shown over the lock screen; only IncomingCallActivity may use restricted lock-screen flags.");
+  }
+  if (
+    !androidViewModel.includes("fun lockForDeviceLock()") ||
+    !androidViewModel.includes("threads = emptyList()") ||
+    !androidViewModel.includes("archivedThreads = emptyList()") ||
+    !androidViewModel.includes("currentIdentity = null") ||
+    !androidViewModel.includes("vaultLocked = true")
+  ) {
+    violations.push("Android device-lock handling does not clear decrypted chat/profile state.");
   }
 
   const networkConfig = await readFile(androidNetworkConfigPath, "utf8").catch(() => "");

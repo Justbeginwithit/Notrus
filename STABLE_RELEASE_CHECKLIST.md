@@ -20,7 +20,7 @@
 | 8 | Security testing is strong enough for stable | `pass` |
 | 9 | Operational safety is stable | `pass` |
 | 10 | Documentation is honest and complete | `pass` |
-| 11 | Client UX is stable enough for real users | `pass` |
+| 11 | Client UX is stable enough for real users | `partial` |
 | 12 | Real-world maturity threshold | `partial` |
 | 13 | Optional confidence boosters | `external` |
 
@@ -32,8 +32,15 @@ Stable cannot be declared on security evidence alone. The native clients also ne
 
 Repository-controlled polish work is tracked in [docs/STABLE_POLISH_GATE.md](docs/STABLE_POLISH_GATE.md).
 
+Encrypted voice/video/group calls are explicitly out of scope for the current stable text-messaging claim. Future calls must follow [docs/security/encrypted-calls-roadmap.md](docs/security/encrypted-calls-roadmap.md) and must not be used to move the stable bar until normal sync, chat switching, and message-list performance are already reliable.
+
+Call infrastructure status: authenticated opaque mailbox-scoped signaling plus authenticated ICE/STUN/TURN discovery are implemented and covered by `npm run test:call-signaling`. Android/macOS also have microphone permission gates, call UI surfaces, call notifications, Android foreground call service coverage, call-history surfaces, signed media descriptions, and TURN-only routing metadata for privacy mode. Calls remain experimental: lock-screen call UI must be isolated from normal app content, background delivery still has platform/service limitations, macOS-to-Android calls can still get stuck ringing after Android answers, call sounds/timers need more state binding, ghost/stale state convergence needs more device testing, and cross-platform media transport/audio routing is not stable-grade yet.
+
 Re-verify:
 - `npm run test:stable-polish-gate`
+- `npm run test:fast-sync-gate`
+- `npm run test:call-signaling`
+- `npm run test:calls-complete-gate` must pass before encrypted calls can be called stable.
 - Android release/profile build profiling for startup, chat list scroll, message list scroll, send, live receive, attachment rows, and notification-triggered sync.
 - macOS Instruments profiling for launch, sidebar scroll, message list scroll, open thread, live sync update, send/receive, and attachment rows.
 - Manual 1000+ message history test on at least one mid-range Android device and one lower-end Mac profile where available.
@@ -171,21 +178,32 @@ Evidence:
 
 ## 11) Client UX is stable enough for real users
 
-Status: `pass`
+Status: `partial`
 
 Evidence:
 - Core messaging/account/security workflows are present and usable across native clients, including direct messaging, standards-group compatibility flow, and local profile operations.
 - Stable-polish tracking and static regression checks are documented in [docs/STABLE_POLISH_GATE.md](docs/STABLE_POLISH_GATE.md) and enforced by [test-stable-polish-gate.mjs](scripts/test-stable-polish-gate.mjs).
+- Android chat opening now uses keyed non-overlapping conversation detail content, per-thread list state, and no chat-selection `AnimatedContent` transition that can visually stack old/new chat panes.
+- Android detail expanders now use compact chevron rows without full content-size animation, and hot message/thread rows avoid full `animateContentSize`.
 - Android conversation UX now reflects protocol-specific readiness (direct vs group), auto-dismisses transient status surfaces, and keeps security warnings persistent/actionable in [NotrusAndroidApp.kt](native/android/NotrusAndroid/app/src/main/java/com/notrus/android/ui/NotrusAndroidApp.kt) and [NotrusViewModel.kt](native/android/NotrusAndroid/app/src/main/java/com/notrus/android/ui/NotrusViewModel.kt).
 - Android sync materialization runs away from the UI thread, message rows keep stable lazy-list identity/content types, search highlighting is memoized, and message bubbles avoid full content-size animation in the hot list path.
+- Android normal-mode live sync now uses a short event debounce, coalesces duplicate live events while retaining one follow-up sync, and moves heavier transparency/device refresh work behind visible automatic message publication.
 - Android now has a Haptic feedback setting and subtle action feedback for sends, long-press/message actions, archive/delete/mute, read/privacy setting changes, export/import completion, and warnings.
+- macOS chat detail is keyed by thread ID, clears thread-scoped transient composer state on selection change, and precomputes receipt/message-info metadata once per thread render for long histories.
 - macOS compose UX no longer hard-blocks group creation when contacts lack native MLS key packages; it transparently uses compatible standards-group fanout mode, covered by [NotrusMacCheckpointTests.swift](native/macos/NotrusMac/Tests/NotrusMacCheckpointTests.swift).
 - macOS message history uses lazy rendering, sync avoids republishing unchanged thread arrays, message search avoids repeated match-set work per row, and auto-scroll respects Reduce Motion while settling layout after live/manual sync.
+- macOS normal-mode live sync now uses the same short event debounce, coalesces follow-up live events, and defers heavier transparency/device refresh work until after automatic chat updates are published.
 - macOS exposes the same Haptic feedback preference and uses hardware-dependent `NSHapticFeedbackManager` calls only as optional confirmation; unsupported Macs continue without behavior changes.
 - Local account/profile cleanup flows remain available on both clients (delete local profile/contact/thread behaviors in current client models and view models).
 
+Open work:
+- Run the manual stable-performance gate in [docs/STABLE_POLISH_GATE.md](docs/STABLE_POLISH_GATE.md) on release/profile builds with realistic data and live sync.
+- Confirm rapid chat switching, long-chat opening, archived/group chat opening, and live-message arrival are flicker-free on mid-range Android hardware and a base Mac.
+- Capture Android Profiler/Perfetto or Android Studio evidence and macOS Instruments evidence before changing this section back to `pass`.
+
 Re-verify:
 - `npm run test:stable-polish-gate`
+- `npm run test:fast-sync-gate`
 - `npm run test:mac-app`
 - `./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.notrus.android.relay.RelayClientInstrumentedTest` (from `native/android/NotrusAndroid`)
 
@@ -208,6 +226,6 @@ Evidence:
 
 ## Current gate
 
-Notrus can be described as **stable in repository-controlled sections**, with remaining maturity work tracked explicitly.
+Notrus should not be described as full stable while the client polish gate remains `partial`.
 
-To claim full stable under this 13-section bar, section `12` still needs sustained real-world operational history, and section `13` remains external by definition.
+To claim full stable under this 13-section bar, section `11` must pass the manual performance/UX gate, section `12` still needs sustained real-world operational history, and section `13` remains external by definition.

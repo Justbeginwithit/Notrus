@@ -85,6 +85,9 @@ class StrongBoxIdentityProvider(
         return Base64.encodeToString(signature.sign(), Base64.NO_WRAP)
     }
 
+    fun signIdentityText(userId: String, payload: String): String =
+        sign(alias(userId, "signing"), payload)
+
     private fun generateEcKey(alias: String, purpose: Int, preferStrongBox: Boolean): GeneratedKeyPair {
         return if (preferStrongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching { generateEcKeyWithStorageMode(alias, purpose, strongBoxBacked = true) }

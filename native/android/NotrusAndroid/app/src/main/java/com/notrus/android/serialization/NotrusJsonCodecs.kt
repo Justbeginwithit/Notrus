@@ -1,6 +1,7 @@
 package com.notrus.android.serialization
 
 import com.notrus.android.model.CachedMessageState
+import com.notrus.android.model.CachedCallState
 import com.notrus.android.model.ConversationThreadRecord
 import com.notrus.android.model.Jwk
 import com.notrus.android.model.PublicSignalBundle
@@ -98,6 +99,11 @@ internal object NotrusJsonCodecs {
             .put("processedMessageCount", record.processedMessageCount)
             .put("protocol", record.protocol)
             .put("signalPeerUserId", record.signalPeerUserId)
+            .put("callHistory", JSONObject().apply {
+                record.callHistory.forEach { (callId, cached) ->
+                    put(callId, cachedCallToJson(cached))
+                }
+            })
             .put("messageCache", JSONObject().apply {
                 record.messageCache.forEach { (messageId, cached) ->
                     put(messageId, cachedMessageToJson(cached))
@@ -108,6 +114,13 @@ internal object NotrusJsonCodecs {
         json: JSONObject,
         legacyPeerKey: String? = null,
     ): ConversationThreadRecord {
+        val callHistory = linkedMapOf<String, CachedCallState>()
+        val callHistoryJson = json.optJSONObject("callHistory") ?: JSONObject()
+        val callKeys = callHistoryJson.keys()
+        while (callKeys.hasNext()) {
+            val callId = callKeys.next()
+            callHistoryJson.optJSONObject(callId)?.let { callHistory[callId] = jsonToCachedCall(it, fallbackCallId = callId) }
+        }
         val messageCache = linkedMapOf<String, CachedMessageState>()
         val messageCacheJson = json.optJSONObject("messageCache") ?: JSONObject()
         val keys = messageCacheJson.keys()
@@ -121,6 +134,7 @@ internal object NotrusJsonCodecs {
             mutedAt = json.optString("mutedAt").ifBlank { null },
             purgedAt = json.optString("purgedAt").ifBlank { null },
             lastProcessedMessageId = json.optString("lastProcessedMessageId").ifBlank { null },
+            callHistory = callHistory,
             messageCache = messageCache,
             processedMessageCount = json.optInt("processedMessageCount", 0),
             protocol = json.optString("protocol", SignalDirectProtocol),
@@ -129,6 +143,27 @@ internal object NotrusJsonCodecs {
             },
         )
     }
+
+    fun cachedCallToJson(call: CachedCallState): JSONObject =
+        JSONObject()
+            .put("callId", call.callId)
+            .put("createdAt", call.createdAt)
+            .put("kind", call.kind)
+            .put("remoteName", call.remoteName)
+            .put("remoteUserId", call.remoteUserId)
+            .put("senderId", call.senderId)
+            .put("threadId", call.threadId)
+
+    fun jsonToCachedCall(json: JSONObject, fallbackCallId: String? = null): CachedCallState =
+        CachedCallState(
+            callId = json.optString("callId").ifBlank { fallbackCallId.orEmpty() },
+            createdAt = json.optString("createdAt"),
+            kind = json.optString("kind"),
+            remoteName = json.optString("remoteName").ifBlank { null },
+            remoteUserId = json.optString("remoteUserId").ifBlank { null },
+            senderId = json.optString("senderId"),
+            threadId = json.optString("threadId"),
+        )
 
     fun cachedMessageToJson(message: CachedMessageState): JSONObject =
         JSONObject()

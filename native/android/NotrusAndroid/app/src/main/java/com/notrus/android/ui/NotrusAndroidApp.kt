@@ -5,14 +5,20 @@
 
 package com.notrus.android.ui
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -50,6 +56,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -60,7 +67,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
@@ -69,7 +79,10 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -109,6 +122,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -119,7 +133,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -129,8 +145,13 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.notrus.android.BuildConfig
+import com.notrus.android.model.ActiveCallState
 import com.notrus.android.model.AndroidContactTrustRecord
 import com.notrus.android.model.AppUiState
+import com.notrus.android.model.AudioDiagnosticsReport
+import com.notrus.android.model.CallDirection
+import com.notrus.android.model.CallPhase
+import com.notrus.android.model.CachedCallState
 import com.notrus.android.model.ConversationThread
 import com.notrus.android.model.DecryptedMessage
 import com.notrus.android.model.DeviceInventoryAlias
@@ -138,6 +159,7 @@ import com.notrus.android.model.DeviceInventoryProfile
 import com.notrus.android.model.NotificationContentVisibility
 import com.notrus.android.model.NotificationLockscreenVisibility
 import com.notrus.android.model.RelayLinkedDevice
+import com.notrus.android.model.RelayCallSignal
 import com.notrus.android.model.RelayUser
 import com.notrus.android.model.SecureAttachmentReference
 import com.notrus.android.model.selectedThread
@@ -156,16 +178,19 @@ private const val MessageAutoScrollDelayMs = 80L
 private val PanelShape = RoundedCornerShape(26.dp)
 private val RowShape = RoundedCornerShape(24.dp)
 private val BubbleShape = RoundedCornerShape(24.dp)
+private val PillTextFieldShape = RoundedCornerShape(28.dp)
 
 private enum class WorkspaceDestination(
     val label: String,
     val icon: ImageVector,
+    val showInNavigation: Boolean = true,
 ) {
     Chats("Chats", Icons.AutoMirrored.Rounded.Chat),
-    Archived("Archived", Icons.Rounded.Lock),
-    Contacts("Contacts", Icons.Rounded.Search),
+    Calls("Calls", Icons.Rounded.Call),
+    Contacts("Contacts", Icons.Rounded.Person),
     Security("Security", Icons.Rounded.Security),
     Settings("Settings", Icons.Rounded.Settings),
+    Archived("Archived", Icons.Rounded.Lock, showInNavigation = false),
 }
 
 private enum class BannerTone {
@@ -173,6 +198,17 @@ private enum class BannerTone {
     Warning,
     Success,
 }
+
+private data class CallHistoryUiRow(
+    val id: String,
+    val thread: ConversationThread,
+    val call: CachedCallState,
+    val remoteName: String,
+    val title: String,
+    val subtitle: String,
+    val incoming: Boolean,
+    val failed: Boolean,
+)
 
 private enum class NotrusHaptic {
     Light,
@@ -217,8 +253,25 @@ fun NotrusAndroidApp(
     activity: FragmentActivity,
 ) {
     var pendingAttachmentSave by remember { mutableStateOf<PendingAttachmentSaveRequest?>(null) }
+    var pendingCallStartThreadId by remember { mutableStateOf<String?>(null) }
+    var pendingCallAccept by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     val hapticView = LocalView.current
+    fun microphonePermissionGranted(): Boolean =
+        ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    fun updateMicrophonePermissionSnapshot() {
+        viewModel.updateMicrophonePermissionStatus(if (microphonePermissionGranted()) "granted" else "denied")
+    }
+
+    fun openAndroidAppSettings() {
+        activity.startActivity(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", activity.packageName, null),
+            ),
+        )
+    }
 
     val importArchiveLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -259,9 +312,54 @@ fun NotrusAndroidApp(
         }
         pendingAttachmentSave = null
     }
+    val microphonePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val permanentlyDenied = !granted &&
+            !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.RECORD_AUDIO)
+        viewModel.updateMicrophonePermissionStatus(if (granted) "granted" else if (permanentlyDenied) "permanently-denied" else "denied")
+        if (granted) {
+            pendingCallStartThreadId?.let(viewModel::startVoiceCall)
+            if (pendingCallAccept) {
+                viewModel.acceptActiveCall()
+            }
+        } else {
+            viewModel.onMicrophonePermissionDenied(permanentlyDenied)
+        }
+        pendingCallStartThreadId = null
+        pendingCallAccept = false
+    }
+
+    fun requestMicrophoneThenStartCall(threadId: String) {
+        updateMicrophonePermissionSnapshot()
+        if (microphonePermissionGranted()) {
+            viewModel.startVoiceCall(threadId)
+            return
+        }
+        pendingCallStartThreadId = threadId
+        pendingCallAccept = false
+        viewModel.onMicrophonePermissionPromptStarted()
+        microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    fun requestMicrophoneThenAcceptCall() {
+        updateMicrophonePermissionSnapshot()
+        if (microphonePermissionGranted()) {
+            viewModel.acceptActiveCall()
+            return
+        }
+        pendingCallStartThreadId = null
+        pendingCallAccept = true
+        viewModel.onMicrophonePermissionPromptStarted()
+        microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
 
     var destination by rememberSaveable { mutableStateOf(WorkspaceDestination.Chats) }
     var chatQuery by rememberSaveable { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        updateMicrophonePermissionSnapshot()
+    }
 
     LaunchedEffect(state.statusMessage, state.isBusy) {
         val message = state.statusMessage
@@ -309,6 +407,9 @@ fun NotrusAndroidApp(
                 enhancedVisuals = state.visualEffectsEnabled,
                 destination = destination,
                 onDestinationChange = { destination = it },
+                onStartVoiceCall = ::requestMicrophoneThenStartCall,
+                onAcceptCall = ::requestMicrophoneThenAcceptCall,
+                onOpenAppSettings = ::openAndroidAppSettings,
                 wideLayout = wideLayout,
                 chatQuery = chatQuery,
                 onChatQueryChange = { chatQuery = it },
@@ -467,6 +568,7 @@ private fun OnboardingView(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     label = { Text("Relay origin") },
+                    shape = PillTextFieldShape,
                 )
                 OutlinedTextField(
                     value = state.onboardingDisplayName,
@@ -474,6 +576,7 @@ private fun OnboardingView(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     label = { Text("Display name") },
+                    shape = PillTextFieldShape,
                 )
                 OutlinedTextField(
                     value = state.onboardingUsername,
@@ -481,6 +584,7 @@ private fun OnboardingView(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     label = { Text("Username") },
+                    shape = PillTextFieldShape,
                 )
                 Button(
                     onClick = {
@@ -509,6 +613,7 @@ private fun OnboardingView(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     label = { Text("Import passphrase") },
+                    shape = PillTextFieldShape,
                 )
                 FilledTonalButton(
                     onClick = {
@@ -537,6 +642,9 @@ private fun WorkspaceScaffold(
     enhancedVisuals: Boolean,
     destination: WorkspaceDestination,
     onDestinationChange: (WorkspaceDestination) -> Unit,
+    onStartVoiceCall: (String) -> Unit,
+    onAcceptCall: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     wideLayout: Boolean,
     chatQuery: String,
     onChatQueryChange: (String) -> Unit,
@@ -552,6 +660,13 @@ private fun WorkspaceScaffold(
     var messageSearchActive by rememberSaveable { mutableStateOf(false) }
     var messageSearchQuery by rememberSaveable(selectedThread?.id) { mutableStateOf("") }
     var activeMessageSearchMatchIndex by rememberSaveable(selectedThread?.id) { mutableStateOf(0) }
+    var callFullscreenVisible by rememberSaveable { mutableStateOf(false) }
+    var conversationInfoThreadId by rememberSaveable { mutableStateOf<String?>(null) }
+    val conversationInfoThread = remember(conversationInfoThreadId, state.threads, state.archivedThreads) {
+        conversationInfoThreadId?.let { id ->
+            (state.threads + state.archivedThreads).firstOrNull { it.id == id }
+        }
+    }
     val messageSearchMatches = remember(selectedThread?.messages, messageSearchQuery) {
         val query = messageSearchQuery.trim()
         val messages = selectedThread?.messages.orEmpty()
@@ -585,6 +700,19 @@ private fun WorkspaceScaffold(
         )
     }
 
+    LaunchedEffect(state.activeCall?.callId, state.activeCall?.phase, state.callForegroundPresentation) {
+        val call = state.activeCall
+        callFullscreenVisible = when {
+            call == null -> false
+            call.phase == CallPhase.Incoming -> state.callForegroundPresentation == "fullscreen"
+            else -> true
+        }
+    }
+
+    BackHandler(enabled = callFullscreenVisible && state.activeCall != null) {
+        callFullscreenVisible = false
+    }
+
     Scaffold(
         containerColor = Color.Transparent,
         contentWindowInsets = WindowInsets(0.dp),
@@ -599,6 +727,8 @@ private fun WorkspaceScaffold(
                 onDeleteConversationHistory = viewModel::deleteConversationHistory,
                 onResetConversationSession = viewModel::resetConversationSession,
                 onToggleConversationMuted = viewModel::toggleConversationMuted,
+                onStartVoiceCall = onStartVoiceCall,
+                onOpenConversationInfo = { conversationInfoThreadId = it.id },
                 messageSearchEnabled = messageSearchEnabled,
                 messageSearchActive = messageSearchActive,
                 messageSearchQuery = messageSearchQuery,
@@ -645,7 +775,7 @@ private fun WorkspaceScaffold(
                         MaterialTheme.colorScheme.surface
                     },
                 ) {
-                    WorkspaceDestination.entries.forEach { item ->
+                    WorkspaceDestination.entries.filter { it.showInNavigation }.forEach { item ->
                         NavigationBarItem(
                             selected = destination == item,
                             onClick = { onDestinationChange(item) },
@@ -657,7 +787,7 @@ private fun WorkspaceScaffold(
             }
         },
         floatingActionButton = {
-            if (destination == WorkspaceDestination.Chats && !showConversationDetail) {
+            if (destination == WorkspaceDestination.Chats && !showConversationDetail && state.activeCall == null) {
                 FilledTonalButton(
                     onClick = { onDestinationChange(WorkspaceDestination.Contacts) },
                     shape = RoundedCornerShape(18.dp),
@@ -689,7 +819,7 @@ private fun WorkspaceScaffold(
                             .clip(if (enhancedVisuals) PanelShape else RoundedCornerShape(0.dp)),
                     ) {
                         Spacer(modifier = Modifier.height(12.dp))
-                        WorkspaceDestination.entries.forEach { item ->
+                        WorkspaceDestination.entries.filter { it.showInNavigation }.forEach { item ->
                             NavigationRailItem(
                                 selected = destination == item,
                                 onClick = { onDestinationChange(item) },
@@ -722,13 +852,32 @@ private fun WorkspaceScaffold(
                         enhancedVisuals = enhancedVisuals,
                     )
 
+                    AnimatedVisibility(
+                        visible = state.activeCall != null && !callFullscreenVisible,
+                        enter = fadeIn(tween(160)) + expandVertically(tween(180, easing = FastOutSlowInEasing)),
+                        exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutSlowInEasing)),
+                    ) {
+                        state.activeCall?.let { call ->
+                            CompactCallPill(
+                                call = call,
+                                hapticsEnabled = state.hapticFeedbackEnabled,
+                                onExpand = {
+                                    callFullscreenVisible = true
+                                },
+                                onEnd = viewModel::endActiveCall,
+                                onDismiss = viewModel::dismissActiveCall,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+
                     AnimatedContent(
                         targetState = destination,
                         transitionSpec = {
-                            val enterDuration = if (enhancedVisuals) 220 else 0
-                            val exitDuration = if (enhancedVisuals) 160 else 0
-                            (fadeIn(tween(enterDuration)) + slideInHorizontally(tween(enterDuration)) { width -> width / 18 }) togetherWith
-                                (fadeOut(tween(exitDuration)) + slideOutHorizontally(tween(exitDuration)) { width -> -width / 18 })
+                            val enterDuration = if (enhancedVisuals) 150 else 0
+                            val exitDuration = if (enhancedVisuals) 100 else 0
+                            (fadeIn(tween(enterDuration)) + slideInHorizontally(tween(enterDuration)) { width -> width / 42 }) togetherWith
+                                fadeOut(tween(exitDuration))
                         },
                         label = "workspace-destination",
                     ) { currentDestination ->
@@ -741,11 +890,27 @@ private fun WorkspaceScaffold(
                                 chatQuery = chatQuery,
                                 onChatQueryChange = onChatQueryChange,
                                 onShowContacts = { onDestinationChange(WorkspaceDestination.Contacts) },
+                                onShowArchived = { onDestinationChange(WorkspaceDestination.Archived) },
                                 onAttachFiles = onAttachFiles,
                                 onSaveAttachment = onSaveAttachment,
+                                onStartVoiceCall = onStartVoiceCall,
+                                onAcceptCall = onAcceptCall,
+                                onOpenAppSettings = onOpenAppSettings,
                                 wideLayout = wideLayout,
                                 messageSearchQuery = messageSearchQuery,
                                 activeSearchMessageId = activeSearchMessageId,
+                            )
+
+                            WorkspaceDestination.Calls -> CallsScreen(
+                                state = state,
+                                enhancedVisuals = enhancedVisuals,
+                                onOpenChat = { threadId, remoteUserId ->
+                                    onDestinationChange(WorkspaceDestination.Chats)
+                                    viewModel.openCallHistoryThread(activity, threadId, remoteUserId)
+                                },
+                                onStartVoiceCall = onStartVoiceCall,
+                                onDismissCall = viewModel::dismissActiveCall,
+                                onEndCall = viewModel::endActiveCall,
                             )
 
                             WorkspaceDestination.Contacts -> ContactsScreen(
@@ -782,10 +947,57 @@ private fun WorkspaceScaffold(
                                 onExportChatBackup = onExportChatBackup,
                                 onImportChatBackup = onImportChatBackup,
                                 onOpenSecurity = { onDestinationChange(WorkspaceDestination.Security) },
+                                onOpenAppSettings = onOpenAppSettings,
                             )
                         }
                     }
                 }
+            }
+
+            if (callFullscreenVisible) {
+                state.activeCall?.let { call ->
+                    FullscreenCallOverlay(
+                        call = call,
+                        hapticsEnabled = state.hapticFeedbackEnabled,
+                        onMinimize = { callFullscreenVisible = false },
+                        onOpenChat = {
+                            callFullscreenVisible = false
+                            onDestinationChange(WorkspaceDestination.Chats)
+                            viewModel.selectThread(call.threadId)
+                        },
+                        onAccept = onAcceptCall,
+                        onDecline = viewModel::declineActiveCall,
+                        onEnd = viewModel::endActiveCall,
+                        onDismiss = viewModel::dismissActiveCall,
+                        onToggleMute = viewModel::toggleActiveCallMuted,
+                        onToggleSpeaker = viewModel::toggleActiveCallSpeaker,
+                        onOpenAppSettings = onOpenAppSettings,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .align(Alignment.Center),
+                    )
+                }
+            }
+
+            conversationInfoThread?.let { thread ->
+                AlertDialog(
+                    onDismissRequest = { conversationInfoThreadId = null },
+                    title = { Text("Conversation info") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            DetailLine(label = "Protocol", value = thread.protocolLabel)
+                            DetailLine(label = "Transport", value = thread.protocol)
+                            DetailLine(label = "Participants", value = thread.participants.size.toString())
+                            DetailLine(label = "Local access", value = if (thread.supported) "Can decrypt and send" else "Read only")
+                            DetailLine(label = "Notifications", value = if (thread.muted) "Muted" else "Enabled")
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { conversationInfoThreadId = null }) {
+                            Text("Done")
+                        }
+                    },
+                )
             }
         }
     }
@@ -803,6 +1015,8 @@ private fun WorkspaceTopBar(
     onDeleteConversationHistory: (String) -> Unit,
     onResetConversationSession: (String) -> Unit,
     onToggleConversationMuted: (String) -> Unit,
+    onStartVoiceCall: (String) -> Unit,
+    onOpenConversationInfo: (ConversationThread) -> Unit,
     messageSearchEnabled: Boolean,
     messageSearchActive: Boolean,
     messageSearchQuery: String,
@@ -908,7 +1122,25 @@ private fun WorkspaceTopBar(
         }
         if (state.currentIdentity != null) {
             if (showConversationDetail && selectedThread != null) {
-                var actionsExpanded by remember { mutableStateOf(false) }
+                var actionsExpanded by rememberSaveable(selectedThread.id) { mutableStateOf(false) }
+                val callsHealth = state.relayHealth?.calls
+                val callAvailable = state.callsEnabled &&
+                    callsHealth?.let { it.signalingEnabled == true && it.voiceEnabled == true } == true &&
+                    selectedThread.participantIds.size == 2 &&
+                    state.activeCall == null
+                IconButton(
+                    onClick = {
+                        haptic(NotrusHaptic.Medium)
+                        onStartVoiceCall(selectedThread.id)
+                    },
+                    enabled = callAvailable,
+                ) {
+                    Icon(
+                        Icons.Rounded.Call,
+                        contentDescription = "Start voice call",
+                        tint = if (callAvailable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 IconButton(
                     onClick = {
                         haptic()
@@ -938,6 +1170,15 @@ private fun WorkspaceTopBar(
                         onDismissRequest = { actionsExpanded = false },
                     ) {
                         DropdownMenuItem(
+                            text = { Text("Refresh") },
+                            leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                            onClick = {
+                                haptic()
+                                actionsExpanded = false
+                                onRefresh()
+                            },
+                        )
+                        DropdownMenuItem(
                             text = { Text("Archive chat") },
                             onClick = {
                                 haptic(NotrusHaptic.Success)
@@ -946,21 +1187,20 @@ private fun WorkspaceTopBar(
                             },
                         )
                         DropdownMenuItem(
+                            text = { Text("Conversation info") },
+                            leadingIcon = { Icon(Icons.Rounded.Info, contentDescription = null) },
+                            onClick = {
+                                haptic()
+                                actionsExpanded = false
+                                onOpenConversationInfo(selectedThread)
+                            },
+                        )
+                        DropdownMenuItem(
                             text = { Text(if (selectedThread.muted) "Unmute notifications" else "Mute notifications") },
                             onClick = {
                                 haptic()
                                 actionsExpanded = false
                                 onToggleConversationMuted(selectedThread.id)
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Search messages") },
-                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                            enabled = messageSearchEnabled,
-                            onClick = {
-                                haptic()
-                                actionsExpanded = false
-                                onOpenMessageSearch()
                             },
                         )
                         DropdownMenuItem(
@@ -984,15 +1224,17 @@ private fun WorkspaceTopBar(
                     }
                 }
             }
-            IconButton(onClick = {
-                haptic()
-                onRefresh()
-            }) {
-                Icon(
-                    Icons.Rounded.Refresh,
-                    contentDescription = "Refresh",
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
+            if (!(showConversationDetail && selectedThread != null)) {
+                IconButton(onClick = {
+                    haptic()
+                    onRefresh()
+                }) {
+                    Icon(
+                        Icons.Rounded.Refresh,
+                        contentDescription = "Refresh",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
             }
         }
     }
@@ -1168,8 +1410,12 @@ private fun ChatsScreen(
     chatQuery: String,
     onChatQueryChange: (String) -> Unit,
     onShowContacts: () -> Unit,
+    onShowArchived: () -> Unit,
     onAttachFiles: () -> Unit,
     onSaveAttachment: (String, SecureAttachmentReference) -> Unit,
+    onStartVoiceCall: (String) -> Unit,
+    onAcceptCall: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     wideLayout: Boolean,
     messageSearchQuery: String,
     activeSearchMessageId: String?,
@@ -1204,6 +1450,7 @@ private fun ChatsScreen(
                 onChatQueryChange = onChatQueryChange,
                 onThreadClick = viewModel::selectThread,
                 onShowContacts = onShowContacts,
+                onShowArchived = onShowArchived,
                 modifier = Modifier
                     .width(360.dp)
                     .fillMaxHeight(),
@@ -1219,25 +1466,16 @@ private fun ChatsScreen(
                     .weight(1f)
                     .fillMaxHeight(),
             ) {
-                AnimatedContent(
-                    targetState = selectedThread?.id,
-                    transitionSpec = {
-                        val enterDuration = if (enhancedVisuals) 220 else 0
-                        val exitDuration = if (enhancedVisuals) 150 else 0
-                        (fadeIn(tween(enterDuration)) + slideInHorizontally(tween(enterDuration)) { width -> width / 20 }) togetherWith
-                            (fadeOut(tween(exitDuration)) + slideOutHorizontally(tween(exitDuration)) { width -> -width / 20 })
-                    },
-                    label = "wide-chat-selection",
-                ) { selectedThreadId ->
-                    val activeThread = state.threads.firstOrNull { it.id == selectedThreadId }
-                    if (activeThread == null) {
-                        EmptyState(
-                            title = "Choose a conversation",
-                            body = "Search contacts or pick an existing chat to start messaging from Android.",
-                            actionLabel = "Open contacts",
-                            onAction = onShowContacts,
-                        )
-                    } else {
+                val activeThread = state.threads.firstOrNull { it.id == selectedThread?.id }
+                if (activeThread == null) {
+                    EmptyState(
+                        title = "Choose a conversation",
+                        body = "Search contacts or pick an existing chat to start messaging from Android.",
+                        actionLabel = "Open contacts",
+                        onAction = onShowContacts,
+                    )
+                } else {
+                    key(activeThread.id) {
                         ConversationPane(
                             state = state,
                             thread = activeThread,
@@ -1246,6 +1484,9 @@ private fun ChatsScreen(
                             enhancedVisuals = enhancedVisuals,
                             onAttachFiles = onAttachFiles,
                             onSaveAttachment = onSaveAttachment,
+                            onStartVoiceCall = onStartVoiceCall,
+                            onAcceptCall = onAcceptCall,
+                            onOpenAppSettings = onOpenAppSettings,
                             wideLayout = true,
                             messageSearchQuery = messageSearchQuery,
                             activeSearchMessageId = activeSearchMessageId,
@@ -1258,27 +1499,36 @@ private fun ChatsScreen(
         AnimatedContent(
             targetState = selectedThread?.id,
             transitionSpec = {
-                val enterDuration = if (enhancedVisuals) 220 else 0
-                val exitDuration = if (enhancedVisuals) 160 else 0
-                (fadeIn(tween(enterDuration)) + slideInHorizontally(tween(enterDuration)) { width -> width / 12 }) togetherWith
-                    (fadeOut(tween(exitDuration)) + slideOutHorizontally(tween(exitDuration)) { width -> -width / 14 })
+                val enterDuration = if (enhancedVisuals) 210 else 0
+                val exitDuration = if (enhancedVisuals) 170 else 0
+                val enteringDetail = targetState != null
+                val direction = if (enteringDetail) 1 else -1
+                (fadeIn(tween(enterDuration, easing = FastOutSlowInEasing)) +
+                    slideInHorizontally(tween(enterDuration, easing = FastOutSlowInEasing)) { width -> direction * width / 10 }) togetherWith
+                    (fadeOut(tween(exitDuration)) +
+                        slideOutHorizontally(tween(exitDuration, easing = FastOutSlowInEasing)) { width -> -direction * width / 12 })
             },
-            label = "mobile-chat-navigation",
+            label = "mobile-chat-open",
         ) { selectedThreadId ->
             val activeThread = state.threads.firstOrNull { it.id == selectedThreadId }
             if (activeThread != null) {
-                ConversationPane(
-                    state = state,
-                    thread = activeThread,
-                    activity = activity,
-                    viewModel = viewModel,
-                    enhancedVisuals = enhancedVisuals,
-                    onAttachFiles = onAttachFiles,
-                    onSaveAttachment = onSaveAttachment,
-                    wideLayout = false,
-                    messageSearchQuery = messageSearchQuery,
-                    activeSearchMessageId = activeSearchMessageId,
-                )
+                key(activeThread.id) {
+                    ConversationPane(
+                        state = state,
+                        thread = activeThread,
+                        activity = activity,
+                        viewModel = viewModel,
+                        enhancedVisuals = enhancedVisuals,
+                        onAttachFiles = onAttachFiles,
+                        onSaveAttachment = onSaveAttachment,
+                        onStartVoiceCall = onStartVoiceCall,
+                        onAcceptCall = onAcceptCall,
+                        onOpenAppSettings = onOpenAppSettings,
+                        wideLayout = false,
+                        messageSearchQuery = messageSearchQuery,
+                        activeSearchMessageId = activeSearchMessageId,
+                    )
+                }
             } else {
                 ChatListPane(
                     state = state,
@@ -1288,6 +1538,7 @@ private fun ChatsScreen(
                     onChatQueryChange = onChatQueryChange,
                     onThreadClick = viewModel::selectThread,
                     onShowContacts = onShowContacts,
+                    onShowArchived = onShowArchived,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -1304,6 +1555,7 @@ private fun ChatListPane(
     onChatQueryChange: (String) -> Unit,
     onThreadClick: (String) -> Unit,
     onShowContacts: () -> Unit,
+    onShowArchived: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
@@ -1318,24 +1570,24 @@ private fun ChatListPane(
         }
 
         item {
-            OutlinedTextField(
+            CompactSearchField(
                 value = chatQuery,
                 onValueChange = onChatQueryChange,
                 modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                label = { Text("Search chats") },
-                leadingIcon = {
-                    Icon(Icons.Rounded.Search, contentDescription = null)
-                },
             )
         }
 
         if (state.archivedThreads.isNotEmpty()) {
             item {
-                StatusBanner(
-                    message = "${state.archivedThreads.size} archived chat${if (state.archivedThreads.size == 1) "" else "s"} available in the Archived tab.",
-                    tone = BannerTone.Info,
-                )
+                FilledTonalButton(
+                    onClick = onShowArchived,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                ) {
+                    Icon(Icons.Rounded.Lock, contentDescription = null)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text("${state.archivedThreads.size} archived chat${if (state.archivedThreads.size == 1) "" else "s"}")
+                }
             }
         }
 
@@ -1365,6 +1617,285 @@ private fun ChatListPane(
         }
     }
 }
+
+@Composable
+private fun CompactSearchField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface)
+    Surface(
+        modifier = modifier
+            .height(44.dp)
+            .clip(RoundedCornerShape(22.dp)),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.62f),
+        tonalElevation = 0.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.10f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 14.dp, end = if (value.isBlank()) 14.dp else 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                Icons.Rounded.Search,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+            )
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                textStyle = textStyle,
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                decorationBox = { innerTextField ->
+                    Box(contentAlignment = Alignment.CenterStart) {
+                        if (value.isBlank()) {
+                            Text(
+                                text = "Search chats",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.70f),
+                                maxLines = 1,
+                            )
+                        }
+                        innerTextField()
+                    }
+                },
+            )
+            if (value.isNotBlank()) {
+                IconButton(
+                    onClick = { onValueChange("") },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "Clear search",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallsScreen(
+    state: AppUiState,
+    enhancedVisuals: Boolean,
+    onOpenChat: (String, String?) -> Unit,
+    onStartVoiceCall: (String) -> Unit,
+    onDismissCall: () -> Unit,
+    onEndCall: () -> Unit,
+) {
+    val rows = remember(state.threads, state.archivedThreads, state.currentIdentity?.id) {
+        callHistoryRows(state)
+    }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            SectionHeader(
+                title = "Calls",
+                subtitle = "Voice call signaling, missed calls, and recent call activity.",
+            )
+        }
+
+        state.activeCall?.let { call ->
+            item(key = "active-call-${call.callId}") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RowShape,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                    tonalElevation = 0.dp,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(Icons.Rounded.Call, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = call.remoteName,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = callPhaseLabel(call),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.76f),
+                            )
+                        }
+                        TextButton(onClick = { onOpenChat(call.threadId, call.remoteUserId) }) {
+                            Text("Open")
+                        }
+                        TextButton(onClick = if (call.phase in setOf(CallPhase.Ended, CallPhase.Failed, CallPhase.TimedOut, CallPhase.PermissionDenied)) onDismissCall else onEndCall) {
+                            Text(if (call.phase in setOf(CallPhase.Ended, CallPhase.Failed, CallPhase.TimedOut, CallPhase.PermissionDenied)) "Dismiss" else "End")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (rows.isEmpty()) {
+            item {
+                EmptyStateCard(
+                    title = "No call history yet",
+                    body = "Recent incoming, outgoing, missed, failed, and ended calls will appear here.",
+                )
+            }
+        } else {
+            items(rows, key = { it.id }) { row ->
+                CallHistoryRow(
+                    row = row,
+                    enhancedVisuals = enhancedVisuals,
+                    onOpenChat = { onOpenChat(row.thread.id, row.call.remoteUserId) },
+                    onStartVoiceCall = { onStartVoiceCall(row.thread.id) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallHistoryRow(
+    row: CallHistoryUiRow,
+    enhancedVisuals: Boolean,
+    onOpenChat: () -> Unit,
+    onStartVoiceCall: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RowShape,
+        color = if (enhancedVisuals) {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.78f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        tonalElevation = 0.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.16f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onOpenChat)
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(
+                imageVector = if (row.failed) Icons.Rounded.CallEnd else Icons.Rounded.Call,
+                contentDescription = null,
+                tint = if (row.failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(26.dp),
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = row.remoteName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = row.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = row.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.74f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            FilledTonalButton(
+                onClick = onStartVoiceCall,
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Icon(Icons.Rounded.Call, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Call")
+            }
+        }
+    }
+}
+
+private fun callHistoryRows(state: AppUiState): List<CallHistoryUiRow> {
+    val currentUserId = state.currentIdentity?.id
+    val latestCalls = linkedMapOf<String, Pair<ConversationThread, CachedCallState>>()
+    (state.threads + state.archivedThreads).forEach { thread ->
+        state.threadRecords[thread.id]?.callHistory.orEmpty().forEach { (callId, cached) ->
+            val existing = latestCalls[callId]
+            if (existing == null || existing.second.createdAt < cached.createdAt) {
+                latestCalls[callId] = thread to cached
+            }
+        }
+        thread.callSignals.forEach { signal ->
+            val incoming = signal.senderId != currentUserId
+            val remote = thread.participants.firstOrNull { participant ->
+                if (incoming) participant.id == signal.senderId else participant.id != currentUserId
+            }
+            val cached = CachedCallState(
+                callId = signal.callId,
+                createdAt = signal.createdAt,
+                kind = signal.kind,
+                remoteName = remote?.let { it.displayName.ifBlank { it.username } },
+                remoteUserId = remote?.id,
+                senderId = signal.senderId,
+                threadId = thread.id,
+            )
+            val existing = latestCalls[signal.callId]
+            if (existing == null || existing.second.createdAt < cached.createdAt) {
+                latestCalls[signal.callId] = thread to cached
+            }
+        }
+    }
+    return latestCalls.values
+        .map { (thread, call) ->
+            val incoming = call.senderId != currentUserId
+            val remoteName = call.remoteName ?: thread.title
+            val title = callHistoryTitle(call.kind, incoming)
+            CallHistoryUiRow(
+                id = "${thread.id}-${call.callId}",
+                thread = thread,
+                call = call,
+                remoteName = remoteName,
+                title = title,
+                subtitle = formatConversationTimestamp(call.createdAt),
+                incoming = incoming,
+                failed = call.kind == "call-error" || call.kind == "call-timeout" || call.kind == "call-missed",
+            )
+        }
+        .sortedByDescending { it.call.createdAt }
+}
+
+private fun callHistoryTitle(kind: String, incoming: Boolean): String =
+    when (kind) {
+        "call-offer" -> if (incoming) "Incoming voice call" else "Outgoing voice call"
+        "call-answer", "call-accepted" -> "Connected call"
+        "call-rejected" -> if (incoming) "Declined call" else "Call declined"
+        "call-busy" -> "Busy"
+        "call-timeout", "call-missed" -> if (incoming) "Missed call" else "Unanswered call"
+        "call-ended" -> "Ended call"
+        "call-error" -> "Failed call"
+        else -> kind.replace('-', ' ').replaceFirstChar {
+            if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString()
+        }
+    }
 
 @Composable
 private fun ArchivedChatsScreen(
@@ -1456,11 +1987,16 @@ private fun ConversationPane(
     enhancedVisuals: Boolean,
     onAttachFiles: () -> Unit,
     onSaveAttachment: (String, SecureAttachmentReference) -> Unit,
+    onStartVoiceCall: (String) -> Unit,
+    onAcceptCall: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     wideLayout: Boolean,
     messageSearchQuery: String,
     activeSearchMessageId: String?,
 ) {
-    val messageListState = rememberLazyListState()
+    val messageListState = rememberSaveable(thread.id, saver = LazyListState.Saver) {
+        LazyListState(firstVisibleItemIndex = thread.messages.lastIndex.coerceAtLeast(0))
+    }
     val hapticView = LocalView.current
     fun haptic(type: NotrusHaptic = NotrusHaptic.Light) {
         hapticView.performNotrusHaptic(state.hapticFeedbackEnabled, type)
@@ -1468,11 +2004,28 @@ private fun ConversationPane(
     val canSend = thread.supported && (state.draftText.isNotBlank() || state.pendingAttachments.isNotEmpty()) && !state.isBusy
 
     val latestMessageId = thread.messages.lastOrNull()?.id
+    var lastAutoScrollMessageId by rememberSaveable(thread.id) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(thread.id, latestMessageId, messageSearchQuery) {
         if (thread.messages.isNotEmpty() && messageSearchQuery.isBlank()) {
+            val targetIndex = thread.messages.lastIndex
+            val latestMessage = thread.messages.last()
+            val visibleItems = messageListState.layoutInfo.visibleItemsInfo
+            val lastVisibleIndex = visibleItems.lastOrNull()?.index ?: targetIndex
+            val nearBottom = lastVisibleIndex >= (messageListState.layoutInfo.totalItemsCount - 3).coerceAtLeast(0)
+            val firstOpen = lastAutoScrollMessageId == null
+            val ownOutgoing = latestMessage.senderId == state.currentIdentity?.id
+            if (!firstOpen && !ownOutgoing && !nearBottom) {
+                lastAutoScrollMessageId = latestMessageId
+                return@LaunchedEffect
+            }
             delay(MessageAutoScrollDelayMs)
-            messageListState.scrollToItem(thread.messages.lastIndex)
+            if (firstOpen || kotlin.math.abs(targetIndex - messageListState.firstVisibleItemIndex) > 24) {
+                messageListState.scrollToItem(targetIndex)
+            } else {
+                messageListState.animateScrollToItem(targetIndex)
+            }
+            lastAutoScrollMessageId = latestMessageId
         }
     }
 
@@ -1491,8 +2044,9 @@ private fun ConversationPane(
         if (wideLayout) {
             ConversationHeader(
                 thread = thread,
-                currentUserId = state.currentIdentity?.id,
+                state = state,
                 hapticsEnabled = state.hapticFeedbackEnabled,
+                onStartVoiceCall = { onStartVoiceCall(thread.id) },
                 onHideConversation = { viewModel.hideConversation(thread.id) },
                 onDeleteConversationHistory = { viewModel.deleteConversationHistory(thread.id) },
                 onResetConversationSession = { viewModel.resetConversationSession(thread.id) },
@@ -1559,49 +2113,17 @@ private fun ConversationPane(
             }
         }
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp)
                 .navigationBarsPadding(),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(if (enhancedVisuals) PanelShape else RoundedCornerShape(0.dp))
-                    .background(
-                        if (enhancedVisuals) {
-                            MaterialTheme.colorScheme.surface.copy(alpha = 0.8f)
-                        } else {
-                            Color.Transparent
-                        },
-                    )
-                    .padding(
-                        horizontal = if (enhancedVisuals) 14.dp else 0.dp,
-                        vertical = if (enhancedVisuals) 12.dp else 0.dp,
-                    ),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = if (thread.supported) {
-                            when (thread.protocol) {
-                                "signal-pqxdh-double-ratchet-v1" -> "Secure direct chat"
-                                "mls-rfc9420-v1" -> "Secure group chat"
-                                else -> "Secure conversation"
-                            }
-                        } else {
-                            "Read-only thread on Android"
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
                 AnimatedVisibility(
                     visible = state.pendingAttachments.isNotEmpty(),
                     enter = fadeIn(tween(160)) + expandVertically(tween(180, easing = FastOutSlowInEasing)),
@@ -1657,10 +2179,11 @@ private fun ConversationPane(
                         value = state.draftText,
                         onValueChange = viewModel::updateDraftText,
                         modifier = Modifier.weight(1f),
-                        label = { Text("Message") },
+                        placeholder = { Text("Message") },
                         minLines = 1,
                         maxLines = 4,
                         enabled = thread.supported,
+                        shape = RoundedCornerShape(26.dp),
                     )
                     OutlinedIconButton(
                         onClick = {
@@ -1689,8 +2212,9 @@ private fun ConversationPane(
 @Composable
 private fun ConversationHeader(
     thread: ConversationThread,
-    currentUserId: String?,
+    state: AppUiState,
     hapticsEnabled: Boolean,
+    onStartVoiceCall: () -> Unit,
     onHideConversation: () -> Unit,
     onDeleteConversationHistory: () -> Unit,
     onResetConversationSession: () -> Unit,
@@ -1700,6 +2224,7 @@ private fun ConversationHeader(
     fun haptic(type: NotrusHaptic = NotrusHaptic.Light) {
         hapticView.performNotrusHaptic(hapticsEnabled, type)
     }
+    var conversationInfoOpen by rememberSaveable(thread.id) { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -1715,7 +2240,7 @@ private fun ConversationHeader(
             overflow = TextOverflow.Ellipsis,
         )
         Text(
-            text = participantsSummary(thread, currentUserId),
+            text = participantsSummary(thread, state.currentIdentity?.id),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1725,16 +2250,30 @@ private fun ConversationHeader(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            InlineStatusBadge(
-                label = thread.protocolLabel,
-                tone = MaterialTheme.colorScheme.primary,
-            )
-            InlineStatusBadge(
-                label = if (thread.supported) "Ready to send" else "Read only",
-                tone = if (thread.supported) successTone() else MaterialTheme.colorScheme.tertiary,
-            )
+                InlineStatusBadge(
+                    label = if (thread.supported) "Ready" else "Read only",
+                    tone = if (thread.supported) successTone() else MaterialTheme.colorScheme.tertiary,
+                )
             }
             var actionsExpanded by remember { mutableStateOf(false) }
+            val callsHealth = state.relayHealth?.calls
+            val callAvailable = state.callsEnabled &&
+                callsHealth?.let { it.signalingEnabled == true && it.voiceEnabled == true } == true &&
+                thread.participantIds.size == 2 &&
+                state.activeCall == null
+            IconButton(
+                onClick = {
+                    haptic(NotrusHaptic.Medium)
+                    onStartVoiceCall()
+                },
+                enabled = callAvailable,
+            ) {
+                Icon(
+                    Icons.Rounded.Call,
+                    contentDescription = "Start voice call",
+                    tint = if (callAvailable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Box {
                 IconButton(onClick = {
                     haptic(NotrusHaptic.Medium)
@@ -1752,6 +2291,15 @@ private fun ConversationHeader(
                                 haptic(NotrusHaptic.Success)
                                 actionsExpanded = false
                                 onHideConversation()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Conversation info") },
+                            leadingIcon = { Icon(Icons.Rounded.Info, contentDescription = null) },
+                            onClick = {
+                                haptic()
+                                actionsExpanded = false
+                                conversationInfoOpen = true
                             },
                         )
                         DropdownMenuItem(
@@ -1781,6 +2329,515 @@ private fun ConversationHeader(
                             },
                         )
                     }
+            }
+        }
+    }
+
+    if (conversationInfoOpen) {
+        AlertDialog(
+            onDismissRequest = { conversationInfoOpen = false },
+            title = { Text("Conversation info") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    DetailLine(label = "Protocol", value = thread.protocolLabel)
+                    DetailLine(label = "Transport", value = thread.protocol)
+                    DetailLine(label = "Participants", value = thread.participants.size.toString())
+                    DetailLine(label = "Local access", value = if (thread.supported) "Can decrypt and send" else "Read only")
+                    DetailLine(label = "Notifications", value = if (thread.muted) "Muted" else "Enabled")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { conversationInfoOpen = false }) {
+                    Text("Done")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun CallControlPanel(
+    call: ActiveCallState,
+    hapticsEnabled: Boolean,
+    onAccept: () -> Unit,
+    onDecline: () -> Unit,
+    onEnd: () -> Unit,
+    onDismiss: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleSpeaker: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val hapticView = LocalView.current
+    fun haptic(type: NotrusHaptic = NotrusHaptic.Light) {
+        hapticView.performNotrusHaptic(hapticsEnabled, type)
+    }
+    val permissionBlocked = call.phase == CallPhase.PermissionDenied || call.phase == CallPhase.RequestingPermission
+    val terminal = call.phase == CallPhase.Ended || call.phase == CallPhase.Failed || call.phase == CallPhase.TimedOut
+    val durationLabel = rememberCallDurationLabel(call)
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f),
+        tonalElevation = 2.dp,
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(42.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Rounded.Call,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = callPhaseLabel(call),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Text(
+                        text = call.remoteName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.82f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    durationLabel?.let {
+                        Text(
+                            text = it,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.82f),
+                        )
+                    }
+                }
+                InlineStatusBadge(
+                    label = if (call.direction == CallDirection.Incoming) "Incoming" else "Outgoing",
+                    tone = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            Text(
+                text = "${call.routingStatus} ${call.mediaStatus}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (permissionBlocked) {
+                    TextButton(
+                        onClick = {
+                            haptic()
+                            onOpenAppSettings()
+                        },
+                    ) {
+                        Icon(Icons.Rounded.Settings, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Open settings")
+                    }
+                    TextButton(
+                        onClick = {
+                            haptic()
+                            onDismiss()
+                        },
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Close")
+                    }
+                } else if (call.phase == CallPhase.Incoming) {
+                    FilledTonalButton(
+                        onClick = {
+                            haptic(NotrusHaptic.Success)
+                            onAccept()
+                        },
+                    ) {
+                        Icon(Icons.Rounded.Call, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Answer")
+                    }
+                    Button(
+                        onClick = {
+                            haptic(NotrusHaptic.Warning)
+                            onDecline()
+                        },
+                    ) {
+                        Icon(Icons.Rounded.CallEnd, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Decline")
+                    }
+                } else if (terminal) {
+                    TextButton(
+                        onClick = {
+                            haptic()
+                            onDismiss()
+                        },
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Dismiss")
+                    }
+                } else {
+                    OutlinedIconButton(
+                        onClick = {
+                            haptic()
+                            onToggleMute()
+                        },
+                    ) {
+                        Icon(if (call.muted) Icons.Rounded.MicOff else Icons.Rounded.Mic, contentDescription = "Toggle mute")
+                    }
+                    OutlinedIconButton(
+                        onClick = {
+                            haptic()
+                            onToggleSpeaker()
+                        },
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = "Toggle speaker",
+                            tint = if (call.speakerEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            haptic(NotrusHaptic.Warning)
+                            onEnd()
+                        },
+                    ) {
+                        Icon(Icons.Rounded.CallEnd, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("End")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun callPhaseLabel(call: ActiveCallState): String =
+    when (call.phase) {
+        CallPhase.RequestingPermission -> "Microphone permission required"
+        CallPhase.PermissionDenied -> "Microphone permission required"
+        CallPhase.Incoming -> "Incoming encrypted voice call"
+        CallPhase.Calling -> "Starting encrypted voice call"
+        CallPhase.Ringing -> "Ringing"
+        CallPhase.Connecting -> "Connecting media"
+        CallPhase.SignalingReady -> "Connected"
+        CallPhase.Ended -> "Call ended"
+        CallPhase.Failed -> "Call failed"
+        CallPhase.TimedOut -> "Call timed out"
+    }
+
+@Composable
+private fun rememberCallDurationLabel(call: ActiveCallState): String? {
+    var tick by remember(call.connectedAt, call.phase) { mutableStateOf(0) }
+    LaunchedEffect(call.connectedAt, call.phase) {
+        tick = 0
+        while (call.phase == CallPhase.SignalingReady && call.connectedAt != null) {
+            delay(1_000L)
+            tick += 1
+        }
+    }
+    return remember(call.connectedAt, call.phase, tick) {
+        callDurationLabel(call, now = Instant.now())
+    }
+}
+
+private fun callDurationLabel(call: ActiveCallState, now: Instant): String? {
+    if (call.phase != CallPhase.SignalingReady || call.connectedAt == null) {
+        return null
+    }
+    val connectedAt = runCatching { Instant.parse(call.connectedAt) }.getOrNull() ?: return null
+    val elapsed = java.time.Duration.between(connectedAt, now).seconds.coerceAtLeast(0)
+    val hours = elapsed / 3_600
+    val minutes = (elapsed % 3_600) / 60
+    val seconds = elapsed % 60
+    return if (hours > 0) {
+        "%d:%02d:%02d".format(hours, minutes, seconds)
+    } else {
+        "%d:%02d".format(minutes, seconds)
+    }
+}
+
+@Composable
+private fun FullscreenCallOverlay(
+    call: ActiveCallState,
+    hapticsEnabled: Boolean,
+    onMinimize: () -> Unit,
+    onOpenChat: () -> Unit,
+    onAccept: () -> Unit,
+    onDecline: () -> Unit,
+    onEnd: () -> Unit,
+    onDismiss: () -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleSpeaker: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val hapticView = LocalView.current
+    val terminal = call.phase == CallPhase.Ended || call.phase == CallPhase.Failed || call.phase == CallPhase.TimedOut
+    val permissionBlocked = call.phase == CallPhase.PermissionDenied
+    val durationLabel = rememberCallDurationLabel(call)
+    Surface(
+        modifier = modifier,
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 8.dp,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(screenBackgroundBrush())
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(22.dp),
+        ) {
+            Row(
+                modifier = Modifier.align(Alignment.TopEnd),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedIconButton(onClick = onMinimize) {
+                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Minimize call")
+                }
+                OutlinedIconButton(
+                    onClick = {
+                        if (terminal || permissionBlocked) {
+                            onDismiss()
+                        } else {
+                            onMinimize()
+                        }
+                    },
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close call screen")
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .widthIn(max = 560.dp)
+                    .fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = if (permissionBlocked || call.phase == CallPhase.Failed) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer
+                    },
+                    modifier = Modifier.size(104.dp),
+                ) {
+                    Icon(
+                        imageVector = if (permissionBlocked) Icons.Rounded.MicOff else Icons.Rounded.Call,
+                        contentDescription = null,
+                        modifier = Modifier.padding(26.dp),
+                        tint = if (permissionBlocked || call.phase == CallPhase.Failed) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        },
+                    )
+                }
+
+                Text(
+                    text = call.remoteName,
+                    style = MaterialTheme.typography.headlineMedium,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = callPhaseLabel(call),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                durationLabel?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.headlineSmall,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                Text(
+                    text = "${call.routingStatus} ${call.mediaStatus}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FilterChip(selected = call.direction == CallDirection.Incoming, onClick = {}, label = { Text(if (call.direction == CallDirection.Incoming) "Incoming" else "Outgoing") })
+                    FilterChip(selected = true, onClick = {}, label = { Text("Encrypted signaling") })
+                    FilterChip(selected = false, onClick = onOpenChat, label = { Text("Open chat") })
+                }
+
+                when {
+                    call.phase == CallPhase.Incoming -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                            Button(
+                                onClick = {
+                                    hapticView.performNotrusHaptic(hapticsEnabled, NotrusHaptic.Success)
+                                    onAccept()
+                                },
+                                shape = RoundedCornerShape(20.dp),
+                            ) {
+                                Icon(Icons.Rounded.Call, contentDescription = null)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("Answer")
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    hapticView.performNotrusHaptic(hapticsEnabled, NotrusHaptic.Warning)
+                                    onDecline()
+                                },
+                                shape = RoundedCornerShape(20.dp),
+                            ) {
+                                Icon(Icons.Rounded.CallEnd, contentDescription = null)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("Decline")
+                            }
+                        }
+                    }
+
+                    permissionBlocked -> {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = onOpenAppSettings, shape = RoundedCornerShape(20.dp)) {
+                                Icon(Icons.Rounded.Settings, contentDescription = null)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("Open app settings")
+                            }
+                            TextButton(onClick = onDismiss) {
+                                Text("Close call")
+                            }
+                        }
+                    }
+
+                    terminal -> {
+                        Button(onClick = onDismiss, shape = RoundedCornerShape(20.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = null)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text("Dismiss")
+                        }
+                    }
+
+                    else -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            FilledIconButton(
+                                onClick = {
+                                    hapticView.performNotrusHaptic(hapticsEnabled, NotrusHaptic.Light)
+                                    onToggleMute()
+                                },
+                                modifier = Modifier.size(58.dp),
+                            ) {
+                                Icon(if (call.muted) Icons.Rounded.MicOff else Icons.Rounded.Mic, contentDescription = if (call.muted) "Unmute" else "Mute")
+                            }
+                            FilledIconButton(
+                                onClick = {
+                                    hapticView.performNotrusHaptic(hapticsEnabled, NotrusHaptic.Light)
+                                    onToggleSpeaker()
+                                },
+                                modifier = Modifier.size(58.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = if (call.speakerEnabled) "Disable speaker" else "Enable speaker")
+                            }
+                            FilledIconButton(
+                                onClick = {
+                                    hapticView.performNotrusHaptic(hapticsEnabled, NotrusHaptic.Warning)
+                                    onEnd()
+                                },
+                                modifier = Modifier.size(64.dp),
+                            ) {
+                                Icon(Icons.Rounded.CallEnd, contentDescription = "End call", tint = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactCallPill(
+    call: ActiveCallState,
+    hapticsEnabled: Boolean,
+    onExpand: () -> Unit,
+    onEnd: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val hapticView = LocalView.current
+    val terminal = call.phase == CallPhase.Ended || call.phase == CallPhase.Failed || call.phase == CallPhase.TimedOut || call.phase == CallPhase.PermissionDenied
+    val durationLabel = rememberCallDurationLabel(call)
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .widthIn(max = 520.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .clickable {
+                hapticView.performNotrusHaptic(hapticsEnabled, NotrusHaptic.Light)
+                onExpand()
+            },
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 6.dp,
+        shadowElevation = 6.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.18f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                Icons.Rounded.Call,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = call.remoteName,
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = durationLabel?.let { "${callPhaseLabel(call)} · $it" } ?: callPhaseLabel(call),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(
+                onClick = {
+                    hapticView.performNotrusHaptic(hapticsEnabled, NotrusHaptic.Warning)
+                    if (terminal) onDismiss() else onEnd()
+                },
+                modifier = Modifier.size(38.dp),
+            ) {
+                Icon(
+                    if (terminal) Icons.Rounded.Close else Icons.Rounded.CallEnd,
+                    contentDescription = if (terminal) "Close call status" else "End call",
+                    tint = if (terminal) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                )
             }
         }
     }
@@ -1853,6 +2910,7 @@ private fun ContactsScreen(
                     leadingIcon = {
                         Icon(Icons.Rounded.Search, contentDescription = null)
                     },
+                    shape = PillTextFieldShape,
                 )
                 Text(
                     text = if (query.length >= MinimumDirectorySearchLength) {
@@ -1964,16 +3022,13 @@ private fun SecurityScreen(
                     value = if (state.transparency.chainValid) "Verified" else "Needs review",
                     tone = if (state.transparency.chainValid) successTone() else MaterialTheme.colorScheme.tertiary,
                 )
-                FilterChip(
-                    selected = transparencyDetailsExpanded,
-                    onClick = { transparencyDetailsExpanded = !transparencyDetailsExpanded },
-                    label = { Text(if (transparencyDetailsExpanded) "Hide relay details" else "Show relay details") },
+                DetailsToggleRow(
+                    title = "Relay details",
+                    description = "Protocol, transport, discovery mode, and current transparency head.",
+                    expanded = transparencyDetailsExpanded,
+                    onToggle = { transparencyDetailsExpanded = !transparencyDetailsExpanded },
                 )
-                AnimatedVisibility(
-                    visible = transparencyDetailsExpanded,
-                    enter = fadeIn(tween(160)) + expandVertically(tween(180, easing = FastOutSlowInEasing)),
-                    exit = fadeOut(tween(120)) + shrinkVertically(tween(180, easing = FastOutSlowInEasing)),
-                ) {
+                if (transparencyDetailsExpanded) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         state.transparency.head?.let { head ->
                             DetailLine(label = "Current head", value = head.take(18))
@@ -2015,16 +3070,13 @@ private fun SecurityScreen(
                     DetailLine(label = "Device", value = device.label)
                     DetailLine(label = "Risk", value = device.riskLevel.uppercase())
                 }
-                FilterChip(
-                    selected = deviceDetailsExpanded,
-                    onClick = { deviceDetailsExpanded = !deviceDetailsExpanded },
-                    label = { Text(if (deviceDetailsExpanded) "Hide integrity details" else "Show integrity details") },
+                DetailsToggleRow(
+                    title = "Integrity details",
+                    description = "Device identifier, storage mode, signature, and risk signal state.",
+                    expanded = deviceDetailsExpanded,
+                    onToggle = { deviceDetailsExpanded = !deviceDetailsExpanded },
                 )
-                AnimatedVisibility(
-                    visible = deviceDetailsExpanded,
-                    enter = fadeIn(tween(180)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
-                    exit = fadeOut(tween(140)) + shrinkVertically(tween(180)),
-                ) {
+                if (deviceDetailsExpanded) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         state.currentDevice?.let { device ->
                             DetailLine(label = "Device ID", value = device.id)
@@ -2133,9 +3185,11 @@ private fun SettingsScreen(
     onExportChatBackup: () -> Unit,
     onImportChatBackup: () -> Unit,
     onOpenSecurity: () -> Unit,
+    onOpenAppSettings: () -> Unit,
 ) {
     val scrollState = rememberScrollState()
     val focusManager = LocalFocusManager.current
+    val clipboardManager = LocalClipboardManager.current
     val hapticView = LocalView.current
     fun haptic(type: NotrusHaptic = NotrusHaptic.Light) {
         hapticView.performNotrusHaptic(state.hapticFeedbackEnabled, type)
@@ -2188,6 +3242,7 @@ private fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text("Display name") },
+                shape = PillTextFieldShape,
             )
             OutlinedTextField(
                 value = state.onboardingUsername,
@@ -2195,6 +3250,7 @@ private fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text("Username") },
+                shape = PillTextFieldShape,
             )
             Button(
                 onClick = {
@@ -2360,6 +3416,363 @@ private fun SettingsScreen(
                     },
                 )
             }
+
+            Text(
+                text = "Incoming calls while app is open",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = state.callForegroundPresentation == "fullscreen",
+                    onClick = {
+                        haptic()
+                        viewModel.updateCallForegroundPresentation("fullscreen")
+                    },
+                    label = { Text("Full screen") },
+                    shape = PillTextFieldShape,
+                )
+                FilterChip(
+                    selected = state.callForegroundPresentation == "compact",
+                    onClick = {
+                        haptic()
+                        viewModel.updateCallForegroundPresentation("compact")
+                    },
+                    label = { Text("Compact banner") },
+                    shape = PillTextFieldShape,
+                )
+            }
+
+            Text(
+                text = "Incoming calls in background or lock screen",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = state.callBackgroundPresentation == "fullscreen",
+                    onClick = {
+                        haptic()
+                        viewModel.updateCallBackgroundPresentation("fullscreen")
+                    },
+                    label = { Text("Full screen") },
+                    shape = PillTextFieldShape,
+                )
+                FilterChip(
+                    selected = state.callBackgroundPresentation == "notification-only",
+                    onClick = {
+                        haptic()
+                        viewModel.updateCallBackgroundPresentation("notification-only")
+                    },
+                    label = { Text("Notification only") },
+                    shape = PillTextFieldShape,
+                )
+            }
+        }
+
+        SectionCard(
+            title = "Calls",
+            subtitle = "Signed call signaling is available now; native voice media reports its status inside each call.",
+            enhanced = enhancedVisuals,
+            accent = MaterialTheme.colorScheme.tertiary,
+        ) {
+            val callsHealth = state.relayHealth?.calls
+            val voiceAvailable = callsHealth?.voiceEnabled == true
+            val signalingAvailable = callsHealth?.signalingEnabled == true
+            val turnReady = callsHealth?.turnConfigured == true
+
+            DetailLine(label = "Signaling", value = if (signalingAvailable) "Ready" else "Unavailable")
+            DetailLine(label = "Voice media", value = if (voiceAvailable) "Ready" else "Not enabled")
+            DetailLine(label = "Video media", value = if (callsHealth?.videoEnabled == true) "Ready" else "Later")
+            DetailLine(label = "STUN/TURN", value = "${if (callsHealth?.stunConfigured == true) "STUN" else "No STUN"} / ${if (turnReady) "TURN" else "No TURN"}")
+            DetailLine(
+                label = "Microphone",
+                value = when (state.microphonePermissionStatus) {
+                    "granted" -> "Allowed"
+                    "requesting" -> "Requesting"
+                    "permanently-denied" -> "Disabled in Android settings"
+                    "denied" -> "Not allowed"
+                    else -> "Not checked"
+                },
+            )
+            DetailLine(
+                label = "Audio compatibility",
+                value = when (state.callAudioCompatibility.status) {
+                    "supported" -> "Supported"
+                    "disabled-known-ringrtc-crash" -> "Disabled on this device"
+                    "failed" -> "Failed diagnostics"
+                    else -> "Experimental"
+                },
+            )
+            Text(
+                text = state.callAudioCompatibility.reason,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (state.callAudioCompatibility.status == "failed" ||
+                    state.callAudioCompatibility.status.startsWith("disabled")
+                ) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+
+            if (state.microphonePermissionStatus == "denied" || state.microphonePermissionStatus == "permanently-denied") {
+                FilledTonalButton(
+                    onClick = {
+                        haptic()
+                        onOpenAppSettings()
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Icon(Icons.Rounded.Settings, contentDescription = null)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text("Open Android app settings")
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+
+            Text(
+                text = "Developer audio diagnostics",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = "Runs microphone, playback, and WebRTC startup probes separately so problematic devices can report the exact failing stage.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = {
+                        haptic()
+                        viewModel.runAudioCallDiagnostics()
+                    },
+                    enabled = !state.callAudioDiagnosticsRunning,
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    if (state.callAudioDiagnosticsRunning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Icon(Icons.Rounded.Mic, contentDescription = null)
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(if (state.callAudioDiagnosticsRunning) "Running" else "Run diagnostics")
+                }
+                FilledTonalButton(
+                    onClick = {
+                        haptic()
+                        clipboardManager.setText(AnnotatedString(state.callAudioDiagnosticsReport.toDebugText()))
+                    },
+                    enabled = state.callAudioDiagnosticsReport.steps.isNotEmpty(),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Icon(Icons.Rounded.Info, contentDescription = null)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text("Copy report")
+                }
+            }
+            AudioDiagnosticsReportView(state.callAudioDiagnosticsReport)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "Unsafe native diagnostics",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Keeps crash-risk diagnostics visible for testers. Normal calls stay blocked on firmware with known RingRTC native crashes.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = state.callsExperimentalAudioOverride,
+                    onCheckedChange = { enabled ->
+                        haptic(NotrusHaptic.Warning)
+                        viewModel.updateCallsExperimentalAudioOverride(enabled)
+                    },
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "Enable voice calls",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = if (voiceAvailable) {
+                            "Allows signed encrypted call offers, answer, decline, and hang-up state on this device."
+                        } else {
+                            "Waiting for the selected relay to advertise voice call support."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = state.callsEnabled,
+                    enabled = voiceAvailable,
+                    onCheckedChange = { enabled ->
+                        haptic()
+                        viewModel.updateCallsEnabled(enabled)
+                    },
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "Contacts only",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Reject incoming call attempts from identities outside your contact list.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = state.callsContactsOnly,
+                    onCheckedChange = { enabled ->
+                        haptic()
+                        viewModel.updateCallsContactsOnly(enabled)
+                    },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "Verified contacts only",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Keep calls limited to contacts whose identity safety state you have verified.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = state.callsVerifiedOnly,
+                    onCheckedChange = { enabled ->
+                        haptic()
+                        viewModel.updateCallsVerifiedOnly(enabled)
+                    },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "Force TURN in privacy mode",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = if (turnReady) {
+                            "Privacy mode will prefer relay-routed encrypted media instead of direct peer candidates."
+                        } else {
+                            "Configure TURN on the relay before privacy-mode call routing can be enforced."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = state.callsForceTurnInPrivacyMode,
+                    enabled = turnReady,
+                    onCheckedChange = { enabled ->
+                        haptic()
+                        viewModel.updateCallsForceTurnInPrivacyMode(enabled)
+                    },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "Call ringtone",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Incoming calls use your device ringtone. Outgoing calls use a quiet ringback beep.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = state.callRingtoneEnabled,
+                    onCheckedChange = { enabled ->
+                        haptic()
+                        viewModel.updateCallRingtoneEnabled(enabled)
+                    },
+                )
+            }
         }
 
         SectionCard(
@@ -2456,6 +3869,7 @@ private fun SettingsScreen(
                             viewModel.updateNotificationContentVisibility(option.key)
                         },
                         label = { Text(option.label) },
+                shape = PillTextFieldShape,
                     )
                 }
             }
@@ -2514,6 +3928,7 @@ private fun SettingsScreen(
                             viewModel.updateNotificationLockscreenVisibility(option.key)
                         },
                         label = { Text(option.label) },
+                shape = PillTextFieldShape,
                     )
                 }
             }
@@ -2629,6 +4044,7 @@ private fun SettingsScreen(
                             viewModel.updateThemeMode(mode.key)
                         },
                         label = { Text(mode.label) },
+                shape = PillTextFieldShape,
                     )
                 }
             }
@@ -2661,6 +4077,7 @@ private fun SettingsScreen(
                             viewModel.updateColorTheme(theme.key)
                         },
                         label = { Text(theme.label) },
+                shape = PillTextFieldShape,
                     )
                 }
             }
@@ -2752,12 +4169,14 @@ private fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text("Relay origin") },
+                shape = PillTextFieldShape,
             )
             OutlinedTextField(
                 value = state.witnessOriginsInput,
                 onValueChange = viewModel::updateWitnessOrigins,
                 modifier = Modifier.fillMaxWidth(),
                 label = { Text("Witness origins") },
+                shape = PillTextFieldShape,
             )
             state.relayHealth?.let { health ->
                 DetailLine(label = "Users", value = health.users.toString())
@@ -2778,6 +4197,7 @@ private fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text("Export passphrase") },
+                shape = PillTextFieldShape,
             )
             FilledTonalButton(
                 onClick = {
@@ -2801,6 +4221,7 @@ private fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text("Import passphrase") },
+                shape = PillTextFieldShape,
             )
             FilledTonalButton(
                 onClick = {
@@ -2837,6 +4258,7 @@ private fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text("Backup passphrase") },
+                shape = PillTextFieldShape,
             )
             FilledTonalButton(
                 onClick = {
@@ -2860,6 +4282,7 @@ private fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text("Restore passphrase") },
+                shape = PillTextFieldShape,
             )
             FilledTonalButton(
                 onClick = {
@@ -2961,34 +4384,51 @@ private fun SettingsScreen(
 @Composable
 private fun CurrentIdentityStrip(state: AppUiState, enhancedVisuals: Boolean) {
     val identity = state.currentIdentity
-    SectionCard(
-        title = identity?.displayName ?: "Current profile",
-        subtitle = identity?.let { "@${it.username}" } ?: "No active profile",
-        enhanced = enhancedVisuals,
-        accent = MaterialTheme.colorScheme.primary,
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = if (enhancedVisuals) {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.78f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        tonalElevation = 0.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.12f)),
     ) {
-        DetailLine(
-            label = "Invite code",
-            value = state.currentDirectoryCode ?: "Pending relay registration",
-        )
-        state.currentDevice?.let { device ->
-            DetailLine(label = "This device", value = device.label)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (state.transparency.chainValid) {
-                InlineStatusBadge(
-                    label = "Relay trust verified",
-                    tone = successTone(),
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(
+                Icons.Rounded.Security,
+                contentDescription = null,
+                modifier = Modifier.size(22.dp),
+                tint = if (state.transparency.chainValid) successTone() else MaterialTheme.colorScheme.tertiary,
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = identity?.displayName ?: "Current profile",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-            } else {
-                InlineStatusBadge(
-                    label = "Trust review",
-                    tone = MaterialTheme.colorScheme.tertiary,
+                Text(
+                    text = identity?.let { "@${it.username}" } ?: "No active profile",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
+            InlineStatusBadge(
+                label = if (state.transparency.chainValid) "Trusted" else "Review",
+                tone = if (state.transparency.chainValid) successTone() else MaterialTheme.colorScheme.tertiary,
+            )
             state.relayHealth?.let { health ->
                 InlineStatusBadge(
-                    label = health.protocolLabel,
+                    label = if (health.calls?.signalingEnabled == true) "Relay online" else health.protocolLabel,
                     tone = MaterialTheme.colorScheme.primary,
                 )
             }
@@ -3062,6 +4502,46 @@ private fun SectionCard(
             content()
         },
     )
+}
+
+@Composable
+private fun DetailsToggleRow(
+    title: String,
+    description: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onToggle)
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.44f))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Icon(
+            imageVector = if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+            contentDescription = if (expanded) "Hide details" else "Show details",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
 }
 
 @Composable
@@ -3208,7 +4688,6 @@ private fun ThreadListRow(
             .clip(RowShape)
             .background(rowColor)
             .clickable(onClick = onClick)
-            .animateContentSize(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing))
             .padding(horizontal = 16.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -3296,7 +4775,6 @@ private fun ContactListRow(
             .fillMaxWidth()
             .clip(RowShape)
             .background(rowColor)
-            .animateContentSize(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing))
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -3386,7 +4864,6 @@ private fun LinkedDeviceRow(
             .fillMaxWidth()
             .clip(RowShape)
             .background(rowColor)
-            .animateContentSize(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing))
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -3574,7 +5051,6 @@ private fun ProfileRow(
             .fillMaxWidth()
             .clip(RowShape)
             .background(rowColor)
-            .animateContentSize(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing))
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -3852,6 +5328,7 @@ private fun MessageBubble(
                     minLines = 3,
                     label = { Text("Message text") },
                     modifier = Modifier.fillMaxWidth(),
+                    shape = PillTextFieldShape,
                 )
             },
         )
@@ -3927,41 +5404,35 @@ private fun MessageBubble(
                     )
                 }
 
-                AnimatedVisibility(
-                    visible = message.attachments.isNotEmpty(),
-                    enter = fadeIn(tween(180)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
-                    exit = fadeOut(tween(140)) + shrinkVertically(tween(180)),
-                ) {
-                    if (message.attachments.isNotEmpty()) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = attachmentCountLabel(message.attachments.size),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            message.attachments.forEach { attachment ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = attachment.fileName,
-                                        modifier = Modifier.weight(1f),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    TextButton(onClick = {
-                                        haptic()
-                                        onSaveAttachment(attachment)
-                                    }) {
-                                        Text("Save")
-                                    }
+                if (message.attachments.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = attachmentCountLabel(message.attachments.size),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        message.attachments.forEach { attachment ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = attachment.fileName,
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                TextButton(onClick = {
+                                    haptic()
+                                    onSaveAttachment(attachment)
+                                }) {
+                                    Text("Save")
                                 }
                             }
                         }
@@ -4144,6 +5615,85 @@ private fun DetailLine(
         )
     }
 }
+
+@Composable
+private fun AudioDiagnosticsReportView(report: AudioDiagnosticsReport) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        DetailLine(label = "Diagnostic summary", value = report.summary)
+        if (report.device.isNotBlank()) {
+            DetailLine(label = "Device", value = report.device)
+        }
+        if (report.androidVersion.isNotBlank()) {
+            DetailLine(label = "Android", value = report.androidVersion)
+        }
+        if (report.firmware.isNotBlank()) {
+            DetailLine(label = "Firmware", value = report.firmware)
+        }
+        if (report.currentRoute.isNotBlank()) {
+            DetailLine(label = "Audio route", value = report.currentRoute)
+            DetailLine(label = "Bluetooth", value = if (report.bluetoothConnected) "Connected" else "Not connected")
+            DetailLine(label = "Speaker", value = if (report.speakerphoneAvailable) "Available" else "Not reported")
+        }
+        report.steps.forEach { step ->
+            val tone = when (step.status) {
+                "passed" -> successTone()
+                "blocked" -> MaterialTheme.colorScheme.tertiary
+                "failed" -> MaterialTheme.colorScheme.error
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Icon(
+                    imageVector = when (step.status) {
+                        "passed" -> Icons.Rounded.CheckCircle
+                        "failed" -> Icons.Rounded.WarningAmber
+                        else -> Icons.Rounded.Info
+                    },
+                    contentDescription = null,
+                    tint = tone,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = step.name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "${step.status}: ${step.detail}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun AudioDiagnosticsReport.toDebugText(): String =
+    buildString {
+        appendLine("Notrus Android audio diagnostics")
+        appendLine("generatedAt=$generatedAt")
+        appendLine("summary=$summary")
+        appendLine("device=$device")
+        appendLine("android=$androidVersion")
+        appendLine("firmware=$firmware")
+        appendLine("route=$currentRoute")
+        appendLine("bluetoothConnected=$bluetoothConnected")
+        appendLine("speakerphoneAvailable=$speakerphoneAvailable")
+        appendLine("compatibility=$compatibilityStatus")
+        appendLine("compatibilityReason=$compatibilityReason")
+        steps.forEach { step ->
+            appendLine("${step.status} | ${step.name} | ${step.detail}")
+        }
+    }
 
 @Composable
 private fun StatusRow(

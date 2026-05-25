@@ -42,7 +42,9 @@ assert(
 
 assert(
   androidUi.includes("MessageAutoScrollDelayMs") &&
-    androidUi.includes("messageListState.scrollToItem(thread.messages.lastIndex)"),
+    androidUi.includes("nearBottom") &&
+    androidUi.includes("ownOutgoing") &&
+    androidUi.includes("messageListState.scrollToItem(targetIndex)"),
   "Android conversation must settle layout before jumping to the latest message"
 );
 
@@ -54,6 +56,20 @@ assert(
 assert(
   !androidUi.includes(".background(bubbleColor)\n                .animateContentSize"),
   "Android message bubbles must not animate full content-size changes in the hot message list"
+);
+
+assert(
+  !androidUi.includes("mobile-chat-navigation") &&
+    !androidUi.includes("wide-chat-selection") &&
+    androidUi.includes("key(activeThread.id)") &&
+    androidUi.includes("rememberSaveable(thread.id, saver = LazyListState.Saver)"),
+  "Android chat opening must use keyed non-overlapping detail content with per-thread list state"
+);
+
+assert(
+  androidUi.includes("DetailsToggleRow(") &&
+    !androidUi.includes("animateContentSize"),
+  "Android detail/collapsible surfaces must avoid rough full-content size animation"
 );
 
 assert(
@@ -92,9 +108,15 @@ assert(
 );
 
 assert(
-  macApp.includes("Task.sleep(nanoseconds: 80_000_000)") &&
+  macApp.includes("await Task.yield()") &&
     macApp.includes("proxy.scrollTo(bottomAnchorId, anchor: .bottom)"),
-  "macOS sync/live updates must settle layout and then scroll to the newest message"
+  "macOS sync/live updates must yield for layout and then scroll once to the newest message"
+);
+
+assert(
+  macApp.includes("ConversationView(thread: thread)\n                    .id(thread.id)") &&
+    macApp.includes("buildMessageMetadataById("),
+  "macOS chat detail must be keyed by thread and precompute per-message metadata for long histories"
 );
 
 assert(

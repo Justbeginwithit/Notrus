@@ -219,9 +219,21 @@ data class RelayThread(
     val createdBy: String,
     val participantIds: List<String>,
     val attachmentCount: Int,
+    val callSignals: List<RelayCallSignal> = emptyList(),
     val messages: List<RelayMessage>,
     val deliveryReceipts: List<RelayDeliveryReceipt> = emptyList(),
     val readReceipts: List<RelayReadReceipt> = emptyList(),
+)
+
+data class RelayCallSignal(
+    val callId: String,
+    val createdAt: String,
+    val encryptedPayload: String,
+    val eventId: String,
+    val kind: String,
+    val senderId: String,
+    val signature: String,
+    val threadId: String,
 )
 
 data class RelayDeliveryReceipt(
@@ -243,9 +255,44 @@ data class RelayAbuseControls(
     val powRequiredForRemoteUntrustedClients: Boolean? = null,
 )
 
+data class RelayCallsHealth(
+    val enabled: Boolean? = null,
+    val iceServerEndpoint: String? = null,
+    val maxDurationMs: Long? = null,
+    val maxSignalPayloadBytes: Long? = null,
+    val retentionMs: Long? = null,
+    val signalingEnabled: Boolean? = null,
+    val signalingProtocolVersion: String? = null,
+    val stunConfigured: Boolean? = null,
+    val turnConfigured: Boolean? = null,
+    val turnCredentialMode: String? = null,
+    val turnCredentialTtlMs: Long? = null,
+    val videoEnabled: Boolean? = null,
+    val voiceEnabled: Boolean? = null,
+)
+
+data class RelayIceServer(
+    val urls: List<String>,
+    val username: String? = null,
+    val credential: String? = null,
+    val credentialType: String? = null,
+)
+
+data class RelayIceServerConfig(
+    val ok: Boolean,
+    val expiresAt: String? = null,
+    val iceServers: List<RelayIceServer> = emptyList(),
+    val routingMode: String? = null,
+    val stunConfigured: Boolean? = null,
+    val turnConfigured: Boolean? = null,
+    val turnCredentialMode: String? = null,
+    val turnCredentialTtlMs: Long? = null,
+)
+
 data class RelayHealth(
     val ok: Boolean,
     val abuseControls: RelayAbuseControls? = null,
+    val calls: RelayCallsHealth? = null,
     val androidKeyAttestationRequired: Boolean? = null,
     val androidPlayIntegrityRequired: Boolean? = null,
     val appleDeviceCheckRequired: Boolean? = null,
@@ -397,11 +444,22 @@ data class ConversationThreadRecord(
     val localTitle: String? = null,
     val mutedAt: String? = null,
     val purgedAt: String? = null,
+    val callHistory: Map<String, CachedCallState> = emptyMap(),
     val messageCache: Map<String, CachedMessageState> = emptyMap(),
     val lastProcessedMessageId: String? = null,
     val processedMessageCount: Int = 0,
     val protocol: String,
     val signalPeerUserId: String? = null,
+)
+
+data class CachedCallState(
+    val callId: String,
+    val createdAt: String,
+    val kind: String,
+    val remoteName: String? = null,
+    val remoteUserId: String? = null,
+    val senderId: String,
+    val threadId: String,
 )
 
 data class LocalAttachmentDraft(
@@ -530,11 +588,76 @@ data class ConversationThread(
     val messages: List<DecryptedMessage>,
     val messageCount: Int,
     val attachmentCount: Int,
+    val callSignals: List<RelayCallSignal> = emptyList(),
     val lastActivityAt: String,
     val supported: Boolean,
     val warning: String? = null,
     val archived: Boolean = false,
     val muted: Boolean = false,
+)
+
+enum class CallDirection {
+    Incoming,
+    Outgoing,
+}
+
+enum class CallPhase {
+    RequestingPermission,
+    PermissionDenied,
+    Incoming,
+    Calling,
+    Ringing,
+    Connecting,
+    SignalingReady,
+    Ended,
+    Failed,
+    TimedOut,
+}
+
+data class ActiveCallState(
+    val callId: String,
+    val threadId: String,
+    val remoteUserId: String,
+    val remoteName: String,
+    val direction: CallDirection,
+    val phase: CallPhase,
+    val startedAt: String,
+    val updatedAt: String,
+    val connectedAt: String? = null,
+    val mediaStatus: String,
+    val routingStatus: String,
+    val muted: Boolean = false,
+    val speakerEnabled: Boolean = false,
+)
+
+data class AudioDiagnosticStep(
+    val name: String,
+    val status: String,
+    val detail: String,
+)
+
+data class AudioDiagnosticsReport(
+    val generatedAt: String = "",
+    val summary: String = "Not run",
+    val device: String = "",
+    val androidVersion: String = "",
+    val firmware: String = "",
+    val currentRoute: String = "",
+    val bluetoothConnected: Boolean = false,
+    val speakerphoneAvailable: Boolean = false,
+    val compatibilityStatus: String = "unknown",
+    val compatibilityReason: String = "Audio diagnostics have not run yet.",
+    val steps: List<AudioDiagnosticStep> = emptyList(),
+) {
+    val hasFailure: Boolean
+        get() = steps.any { it.status == "failed" || it.status == "blocked" }
+}
+
+data class CallAudioCompatibility(
+    val status: String = "experimental",
+    val reason: String = "Calls are experimental until audio diagnostics pass on this device.",
+    val knownCrashRuntime: Boolean = false,
+    val diagnosticsPassed: Boolean = false,
 )
 
 enum class NotificationContentVisibility(
@@ -576,6 +699,19 @@ data class AppUiState(
     val notificationPrivacyModeOverride: Boolean = false,
     val notificationSoundEnabled: Boolean = true,
     val notificationVibrationEnabled: Boolean = true,
+    val callsEnabled: Boolean = false,
+    val callsContactsOnly: Boolean = true,
+    val callsVerifiedOnly: Boolean = false,
+    val callsForceTurnInPrivacyMode: Boolean = true,
+    val callForegroundPresentation: String = "fullscreen",
+    val callBackgroundPresentation: String = "fullscreen",
+    val activeCall: ActiveCallState? = null,
+    val microphonePermissionStatus: String = "unknown",
+    val callRingtoneEnabled: Boolean = true,
+    val callAudioCompatibility: CallAudioCompatibility = CallAudioCompatibility(),
+    val callAudioDiagnosticsRunning: Boolean = false,
+    val callAudioDiagnosticsReport: AudioDiagnosticsReport = AudioDiagnosticsReport(),
+    val callsExperimentalAudioOverride: Boolean = false,
     val visualEffectsEnabled: Boolean = true,
     val hapticFeedbackEnabled: Boolean = true,
     val colorThemePreset: String = "ocean",
@@ -595,6 +731,7 @@ data class AppUiState(
     val transparency: TransparencyVerificationResult = TransparencyVerificationResult.empty,
     val threads: List<ConversationThread> = emptyList(),
     val archivedThreads: List<ConversationThread> = emptyList(),
+    val threadRecords: Map<String, ConversationThreadRecord> = emptyMap(),
     val selectedThreadId: String? = null,
     val relayHealth: RelayHealth? = null,
     val vaultLocked: Boolean = false,

@@ -1,8 +1,12 @@
-Beta 0.3.4-beta5
+Beta 0.3.4-beta5 refresh
 
 - Improves Android background notification reliability with foreground data-sync delivery, boot/package rescheduling, dedupe hardening, and non-committing preview decrypt.
+- Adds chunked encrypted attachment handling for files up to 1 GB per attachment on the current native path.
+- Improves normal-mode sync responsiveness and call-sensitive sync polling.
+- Adds experimental call UI, call history, call notifications, lock-screen call surface, microphone permission handling, and call diagnostics. Calls are not stable yet and are not recommended on POCO/Xiaomi/Redmi HyperOS or Android 16 firmware unless diagnostics pass.
 - Hardens Android local message persistence so notification-received messages and update-time syncs keep durable ciphertext/session state before notification bookkeeping.
 - Adds Android archived chats, restore, mute, per-message local deletion, read receipts, build identifiers, and clearer About/settings surfaces.
 - Fixes restored Android archived chats falling back into Archived after manual sync or newly reopened direct chats.
 - Improves macOS account recovery and encrypted chat backup import/export, safety-number verification recovery, relay settings display, and secure-session reset handling.
+- Updates GitHub Actions, Gradle, AndroidX, Signal, and Rust dependencies before release.
 - Documents F-Droid preparation status, conservative security wording, and remaining beta boundaries.

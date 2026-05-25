@@ -140,6 +140,11 @@ async function main() {
 
   try {
     await runCommand("npm", ["run", "scan:secrets"]);
+    await runCommand("npm", ["run", "test:calls-roadmap"]);
+    await runCommand("npm", ["run", "test:call-signaling"]);
+    await runCommand("npm", ["run", "test:native-voice-calls"]);
+    await runCommand("npm", ["run", "test:calls-complete-gate"]);
+    await runCommand("npm", ["run", "test:fast-sync-gate"]);
     await runCommand("npm", ["run", "test:attestation-service"]);
     await runCommand("npm", ["run", "test:attestation-enforcement"]);
     await runCommand("npm", ["run", "test:client-surfaces"]);

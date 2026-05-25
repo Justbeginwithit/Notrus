@@ -135,8 +135,11 @@ final class NotrusMacCheckpointTests: XCTestCase {
         )
         let threadState = ThreadStoreRecord(
             lastProcessedMessageId: "message-1",
-            messageCache: ["message-1": CachedMessageState(body: "restored", hidden: false, status: "ok")],
-            processedMessageCount: 1,
+            messageCache: [
+                "contact-message": CachedMessageState(body: "contact restored", hidden: false, status: "ok"),
+                "own-message": CachedMessageState(body: "own restored", hidden: false, status: "ok")
+            ],
+            processedMessageCount: 2,
             protocolField: "signal-pqxdh-double-ratchet-v1",
             standardsSignalPeerUserId: "peer"
         )
@@ -157,7 +160,96 @@ final class NotrusMacCheckpointTests: XCTestCase {
         XCTAssertEqual(reopened.identity.id, identity.id)
         XCTAssertEqual(reopened.identity.standardsSignalBundle, identity.standardsSignalBundle)
         XCTAssertEqual(reopened.identity.standardsSignalState, identity.standardsSignalState)
-        XCTAssertEqual(reopened.threadRecords["thread-1"]?.messageCache["message-1"]?.body, "restored")
+        XCTAssertEqual(reopened.threadRecords["thread-1"]?.messageCache["contact-message"]?.body, "contact restored")
+        XCTAssertEqual(reopened.threadRecords["thread-1"]?.messageCache["own-message"]?.body, "own restored")
+    }
+
+    func testChatBackupRestorePreservesCurrentSignalPrekeysAndMergesMissingSessions() throws {
+        let baseIdentity = try NotrusCrypto.createIdentity(displayName: "History Merge", username: "historymerge")
+        let currentBundle = PublicSignalBundle(
+            deviceId: 7,
+            identityKey: "current-identity-key",
+            kyberPreKeyId: 9,
+            kyberPreKeyPublic: "current-kyber-public",
+            kyberPreKeySignature: "current-kyber-signature",
+            preKeyId: 9,
+            preKeyPublic: "current-prekey-public",
+            registrationId: 10,
+            signedPreKeyId: 12,
+            signedPreKeyPublic: "current-signed-prekey-public",
+            signedPreKeySignature: "current-signed-prekey-signature"
+        )
+        let backupBundle = PublicSignalBundle(
+            deviceId: 7,
+            identityKey: "backup-identity-key",
+            kyberPreKeyId: 8,
+            kyberPreKeyPublic: "backup-kyber-public",
+            kyberPreKeySignature: "backup-kyber-signature",
+            preKeyId: 8,
+            preKeyPublic: "backup-prekey-public",
+            registrationId: 10,
+            signedPreKeyId: 11,
+            signedPreKeyPublic: "backup-signed-prekey-public",
+            signedPreKeySignature: "backup-signed-prekey-signature"
+        )
+        let currentState = """
+        {"deviceId":7,"identityKeyPair":"current-identity-keypair","knownIdentities":{"bob":"current-bob-identity"},"kyberPreKeyId":9,"kyberPreKeyRecord":"current-kyber-record","preKeyId":9,"preKeyRecord":"current-prekey-record","registrationId":10,"senderKeys":{"group":"current-sender-key"},"sessions":{"bob":"current-bob-session"},"signedPreKeyId":12,"signedPreKeyRecord":"current-signed-prekey-record"}
+        """
+        let backupState = """
+        {"deviceId":7,"identityKeyPair":"backup-identity-keypair","knownIdentities":{"alice":"backup-alice-identity","bob":"backup-bob-identity"},"kyberPreKeyId":8,"kyberPreKeyRecord":"backup-kyber-record","preKeyId":8,"preKeyRecord":"backup-prekey-record","registrationId":10,"senderKeys":{"legacy-group":"backup-sender-key"},"sessions":{"alice":"backup-alice-session","bob":"backup-bob-session"},"signedPreKeyId":11,"signedPreKeyRecord":"backup-signed-prekey-record"}
+        """
+        let currentIdentity = baseIdentity.updatingStandards(
+            signalBundle: currentBundle,
+            signalState: currentState
+        )
+        let backupIdentity = baseIdentity.updatingStandards(
+            signalBundle: backupBundle,
+            signalState: backupState
+        )
+
+        let restored = ChatBackupPortability.restoredIdentity(
+            current: currentIdentity,
+            backup: ChatBackupIdentitySnapshot(identity: backupIdentity)
+        )
+        let restoredStateData = try XCTUnwrap(restored.standardsSignalState?.data(using: .utf8))
+        let restoredState = try XCTUnwrap(JSONSerialization.jsonObject(with: restoredStateData) as? [String: Any])
+        let restoredSessions = try XCTUnwrap(restoredState["sessions"] as? [String: String])
+        let restoredKnownIdentities = try XCTUnwrap(restoredState["knownIdentities"] as? [String: String])
+
+        XCTAssertEqual(restored.standardsSignalBundle?.preKeyId, currentBundle.preKeyId)
+        XCTAssertEqual(restoredState["preKeyId"] as? Int, 9)
+        XCTAssertEqual(restoredState["preKeyRecord"] as? String, "current-prekey-record")
+        XCTAssertEqual(restoredSessions["bob"], "current-bob-session")
+        XCTAssertEqual(restoredSessions["alice"], "backup-alice-session")
+        XCTAssertEqual(restoredKnownIdentities["bob"], "current-bob-identity")
+        XCTAssertEqual(restoredKnownIdentities["alice"], "backup-alice-identity")
+    }
+
+    func testLocalHistoryDeletePreservesSecureThreadMetadataAndWaitsForNewMessages() throws {
+        var record = ThreadStoreRecord(
+            lastProcessedMessageId: "old",
+            messageCache: ["old": CachedMessageState(body: "old plaintext", hidden: false, status: "ok")],
+            processedMessageCount: 1,
+            protocolField: "signal-pqxdh-double-ratchet-v1",
+            standardsSignalPeerUserId: "peer"
+        )
+
+        record.markLocalHistoryDeleted(
+            purgedAt: "2026-05-05T10:01:00Z",
+            currentMessageCount: 1,
+            lastMessageId: "old"
+        )
+
+        XCTAssertEqual(record.standardsSignalPeerUserId, "peer")
+        XCTAssertEqual(record.protocolField, "signal-pqxdh-double-ratchet-v1")
+        XCTAssertTrue(record.messageCache.isEmpty)
+        XCTAssertFalse(record.shouldProcessAfterLocalHistoryDelete(createdAt: "2026-05-05T10:00:00Z"))
+        XCTAssertFalse(record.shouldDisplayAfterLocalHistoryDelete(createdAt: "2026-05-05T10:00:00Z", editOf: nil, cached: nil))
+        XCTAssertTrue(record.shouldProcessAfterLocalHistoryDelete(createdAt: "2026-05-05T10:02:00Z"))
+        XCTAssertTrue(record.shouldDisplayAfterLocalHistoryDelete(createdAt: "2026-05-05T10:02:00Z", editOf: nil, cached: nil))
+        XCTAssertFalse(record.shouldListAfterLocalHistoryDelete(visibleMessageCount: 0, isSelected: false))
+        XCTAssertTrue(record.shouldListAfterLocalHistoryDelete(visibleMessageCount: 1, isSelected: false))
+        XCTAssertTrue(record.shouldListAfterLocalHistoryDelete(visibleMessageCount: 0, isSelected: true))
     }
 
     func testChatBackupDecodesAndroidObjectFormSignalState() throws {
@@ -1075,7 +1167,8 @@ final class NotrusMacCheckpointTests: XCTestCase {
             threadId: sealed.request.threadId ?? "thread-1"
         )
 
-        XCTAssertFalse(sealed.request.ciphertext.contains("super secret"))
+        XCTAssertNotNil(sealed.request.ciphertext)
+        XCTAssertFalse((sealed.request.ciphertext ?? "").contains("super secret"))
         XCTAssertGreaterThan(sealed.request.byteLength, plaintext.count)
         XCTAssertEqual(try NotrusCrypto.openAttachment(relayAttachment, reference: sealed.reference), plaintext)
     }

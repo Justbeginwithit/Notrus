@@ -588,6 +588,17 @@ struct RelayDeliveryReceipt: Codable, Hashable {
     let deliveredAt: String
 }
 
+struct RelayCallSignal: Codable, Hashable {
+    let callId: String
+    let createdAt: String
+    let encryptedPayload: String
+    let eventId: String
+    let kind: String
+    let senderId: String
+    let signature: String
+    let threadId: String
+}
+
 struct RelayThread: Codable, Identifiable, Hashable {
     let deliveryCapability: String?
     let deliveryCapabilityExpiresAt: String?
@@ -605,6 +616,7 @@ struct RelayThread: Codable, Identifiable, Hashable {
     let envelopes: [RelayEnvelope]
     let deliveryReceipts: [RelayDeliveryReceipt]?
     let readReceipts: [RelayReadReceipt]?
+    let callSignals: [RelayCallSignal]?
     let messages: [RelayMessage]
 
     enum CodingKeys: String, CodingKey {
@@ -624,6 +636,7 @@ struct RelayThread: Codable, Identifiable, Hashable {
         case envelopes
         case deliveryReceipts
         case readReceipts
+        case callSignals
         case messages
     }
 }
@@ -691,12 +704,47 @@ struct RelayAbuseControls: Codable {
 struct RelayHealth: Codable {
     let ok: Bool
     let abuseControls: RelayAbuseControls?
+    let calls: RelayCallsHealth?
     let directoryDiscoveryMode: String?
     let protocolPolicy: ProtocolPolicySummary?
     let transparency: RelayTransparencyStatus?
     let serveClient: Bool?
     let users: Int
     let threads: Int
+}
+
+struct RelayCallsHealth: Codable, Hashable {
+    let enabled: Bool?
+    let iceServerEndpoint: String?
+    let maxDurationMs: Int?
+    let maxSignalPayloadBytes: Int?
+    let retentionMs: Int?
+    let signalingEnabled: Bool?
+    let signalingProtocolVersion: String?
+    let stunConfigured: Bool?
+    let turnConfigured: Bool?
+    let turnCredentialMode: String?
+    let turnCredentialTtlMs: Int?
+    let videoEnabled: Bool?
+    let voiceEnabled: Bool?
+}
+
+struct RelayIceServer: Codable, Hashable {
+    let urls: [String]
+    let username: String?
+    let credential: String?
+    let credentialType: String?
+}
+
+struct RelayIceServerConfig: Codable, Hashable {
+    let ok: Bool
+    let expiresAt: String?
+    let iceServers: [RelayIceServer]
+    let routingMode: String?
+    let stunConfigured: Bool?
+    let turnConfigured: Bool?
+    let turnCredentialMode: String?
+    let turnCredentialTtlMs: Int?
 }
 
 struct RelayTransparencyStatus: Codable, Hashable {
@@ -1094,6 +1142,12 @@ struct ReadReceiptResponse: Codable, Hashable {
     let ok: Bool
 }
 
+struct CallSignalPostResponse: Codable, Hashable {
+    let callId: String?
+    let eventId: String?
+    let ok: Bool
+}
+
 struct AbuseReportRequest: Codable, Hashable {
     let createdAt: String
     let messageIds: [String]
@@ -1405,6 +1459,56 @@ struct ThreadStoreRecord: Codable, Hashable {
     }
 }
 
+extension ThreadStoreRecord {
+    mutating func markLocalHistoryDeleted(
+        purgedAt: String,
+        currentMessageCount: Int,
+        lastMessageId: String?
+    ) {
+        hiddenAt = nil
+        self.purgedAt = purgedAt
+        messageCache.removeAll()
+        processedMessageCount = max(processedMessageCount, currentMessageCount)
+        lastProcessedMessageId = lastMessageId ?? lastProcessedMessageId
+    }
+
+    func shouldProcessAfterLocalHistoryDelete(createdAt: String) -> Bool {
+        guard let purgedAt else {
+            return true
+        }
+        return !Self.isoTimestampAtOrBefore(createdAt, purgedAt)
+    }
+
+    func shouldDisplayAfterLocalHistoryDelete(
+        createdAt: String,
+        editOf: String?,
+        cached: CachedMessageState?
+    ) -> Bool {
+        if editOf != nil {
+            return false
+        }
+        if cached?.hidden == true {
+            return false
+        }
+        return shouldProcessAfterLocalHistoryDelete(createdAt: createdAt)
+    }
+
+    func shouldListAfterLocalHistoryDelete(visibleMessageCount: Int, isSelected: Bool) -> Bool {
+        purgedAt == nil || visibleMessageCount > 0 || isSelected
+    }
+
+    private static func isoTimestampAtOrBefore(_ left: String, _ right: String) -> Bool {
+        let formatter = ISO8601DateFormatter()
+        guard
+            let leftDate = formatter.date(from: left),
+            let rightDate = formatter.date(from: right)
+        else {
+            return left <= right
+        }
+        return leftDate <= rightDate
+    }
+}
+
 struct ThreadStoreEnvelope: Codable, Hashable {
     let ciphertext: String
     let generation: Int?
@@ -1584,6 +1688,97 @@ struct ConversationThread: Identifiable, Hashable {
     let messages: [DecryptedMessage]
     let warning: String?
     let supported: Bool
+}
+
+enum CallDirection: String, Hashable {
+    case incoming
+    case outgoing
+}
+
+enum CallPhase: String, Hashable {
+    case requestingPermission
+    case permissionDenied
+    case incoming
+    case calling
+    case ringing
+    case signalingReady
+    case ended
+    case failed
+    case timedOut
+}
+
+struct ActiveCallState: Hashable {
+    let callId: String
+    let threadId: String
+    let remoteUserId: String
+    let remoteName: String
+    let direction: CallDirection
+    let phase: CallPhase
+    let startedAt: String
+    let updatedAt: String
+    let connectedAt: String?
+    let mediaStatus: String
+    let routingStatus: String
+    var muted: Bool = false
+    var speakerEnabled: Bool = false
+
+    init(
+        callId: String,
+        threadId: String,
+        remoteUserId: String,
+        remoteName: String,
+        direction: CallDirection,
+        phase: CallPhase,
+        startedAt: String,
+        updatedAt: String,
+        connectedAt: String? = nil,
+        mediaStatus: String,
+        routingStatus: String,
+        muted: Bool = false,
+        speakerEnabled: Bool = false
+    ) {
+        self.callId = callId
+        self.threadId = threadId
+        self.remoteUserId = remoteUserId
+        self.remoteName = remoteName
+        self.direction = direction
+        self.phase = phase
+        self.startedAt = startedAt
+        self.updatedAt = updatedAt
+        self.connectedAt = connectedAt
+        self.mediaStatus = mediaStatus
+        self.routingStatus = routingStatus
+        self.muted = muted
+        self.speakerEnabled = speakerEnabled
+    }
+}
+
+extension ActiveCallState {
+    func copy(
+        phase: CallPhase? = nil,
+        updatedAt: String? = nil,
+        connectedAt: String? = nil,
+        mediaStatus: String? = nil,
+        routingStatus: String? = nil,
+        muted: Bool? = nil,
+        speakerEnabled: Bool? = nil
+    ) -> ActiveCallState {
+        ActiveCallState(
+            callId: callId,
+            threadId: threadId,
+            remoteUserId: remoteUserId,
+            remoteName: remoteName,
+            direction: direction,
+            phase: phase ?? self.phase,
+            startedAt: startedAt,
+            updatedAt: updatedAt ?? self.updatedAt,
+            connectedAt: connectedAt ?? self.connectedAt,
+            mediaStatus: mediaStatus ?? self.mediaStatus,
+            routingStatus: routingStatus ?? self.routingStatus,
+            muted: muted ?? self.muted,
+            speakerEnabled: speakerEnabled ?? self.speakerEnabled
+        )
+    }
 }
 
 struct StandardsCreateIdentityResponse: Codable {

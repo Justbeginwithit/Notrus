@@ -106,11 +106,12 @@ object StandardsSignalClient {
     ): StandardsSignalEnvelope {
         val store = PersistedSignalProtocolStore.from(state)
         ensurePublishedBundle(store, state)
+        val localAddress = SignalProtocolAddress(localUserId, state.deviceId)
         val remoteAddress = SignalProtocolAddress(remoteUserId, remoteBundle.deviceId)
         if (!store.containsSession(remoteAddress)) {
-            SessionBuilder(store, remoteAddress).process(preKeyBundle(remoteBundle))
+            SessionBuilder(store, localAddress, remoteAddress).process(preKeyBundle(remoteBundle))
         }
-        val cipher = SessionCipher(store, SignalProtocolAddress(localUserId, state.deviceId), remoteAddress)
+        val cipher = SessionCipher(store, localAddress, remoteAddress)
         val encrypted = cipher.encrypt(plaintext.toByteArray(Charsets.UTF_8))
         return StandardsSignalEnvelope(
             messageKind = when (encrypted.type) {

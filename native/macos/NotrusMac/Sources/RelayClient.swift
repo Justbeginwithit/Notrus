@@ -258,6 +258,15 @@ struct RelayClient {
         try await send("/api/health", decode: RelayHealth.self)
     }
 
+    func callIceServers(forceTurn: Bool = false) async throws -> RelayIceServerConfig {
+        let path = forceTurn ? "/api/calls/ice-servers?routing=turn-only" : "/api/calls/ice-servers"
+        return try await send(
+            path,
+            authorizationToken: try currentSessionToken(),
+            decode: RelayIceServerConfig.self
+        )
+    }
+
     private func currentSessionToken() throws -> String {
         guard let sessionToken, !sessionToken.isEmpty else {
             throw RelayClientError.requestFailed("The relay session expired. Bootstrap the session again from this Mac.")
@@ -398,6 +407,35 @@ struct RelayClient {
             body: receipt,
             authorizationToken: deliveryCapability,
             decode: ReadReceiptResponse.self
+        )
+    }
+
+    func postCallSignal(
+        mailboxHandle: String,
+        deliveryCapability: String,
+        signal: RelayCallSignal
+    ) async throws -> CallSignalPostResponse {
+        struct CallSignalRequest: Codable {
+            let callId: String
+            let createdAt: String
+            let encryptedPayload: String
+            let eventId: String
+            let kind: String
+            let signature: String
+        }
+        return try await send(
+            "/api/mailboxes/\(mailboxHandle)/call-signals",
+            method: "POST",
+            body: CallSignalRequest(
+                callId: signal.callId,
+                createdAt: signal.createdAt,
+                encryptedPayload: signal.encryptedPayload,
+                eventId: signal.eventId,
+                kind: signal.kind,
+                signature: signal.signature
+            ),
+            authorizationToken: deliveryCapability,
+            decode: CallSignalPostResponse.self
         )
     }
 

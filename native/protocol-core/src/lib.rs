@@ -3,8 +3,8 @@ pub mod bridge;
 use libsignal_protocol::{IdentityKeyPair, InMemSignalProtocolStore};
 use openmls::prelude::Ciphersuite;
 use openmls_rust_crypto::OpenMlsRustCrypto;
-use rand::rngs::OsRng;
-use rand::TryRngCore as _;
+use rand09::rngs::OsRng;
+use rand09::TryRngCore as _;
 use std::ffi::{CString, c_char};
 
 #[cfg(test)]

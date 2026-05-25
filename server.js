@@ -73,6 +73,22 @@ const SESSION_TOKEN_TTL_MS = Number(process.env.SESSION_TOKEN_TTL_MS || 15 * 60 
 const CONTACT_HANDLE_TTL_MS = Number(process.env.CONTACT_HANDLE_TTL_MS || 10 * 60 * 1000);
 const MAILBOX_HANDLE_TTL_MS = Number(process.env.MAILBOX_HANDLE_TTL_MS || 10 * 60 * 1000);
 const MAILBOX_CAPABILITY_TTL_MS = Number(process.env.MAILBOX_CAPABILITY_TTL_MS || 10 * 60 * 1000);
+const ENABLE_CALL_SIGNALING = env("NOTRUS_ENABLE_CALL_SIGNALING") !== "false";
+const ENABLE_VOICE_CALLS = env("NOTRUS_ENABLE_VOICE_CALLS") !== "false";
+const ENABLE_VIDEO_CALLS = env("NOTRUS_ENABLE_VIDEO_CALLS") === "true";
+const CALL_SIGNAL_RETENTION_MS = Number(process.env.CALL_SIGNAL_RETENTION_MS || 5 * 60 * 1000);
+const CALL_SIGNAL_MAX_PAYLOAD_BYTES = Number(process.env.CALL_SIGNAL_MAX_PAYLOAD_BYTES || 400_000);
+const CALL_MAX_DURATION_MS = Number(process.env.NOTRUS_CALL_MAX_DURATION_MS || 0);
+const CALL_STUN_URLS = parseIceServerUrls(env("NOTRUS_STUN_URLS") ?? "stun:stun.l.google.com:19302", ["stun:", "stuns:"]);
+const CALL_TURN_URLS = parseIceServerUrls(env("NOTRUS_TURN_URLS") ?? "", ["turn:", "turns:"]);
+const CALL_TURN_USERNAME = env("NOTRUS_TURN_USERNAME")?.trim() ?? "";
+const CALL_TURN_PASSWORD = env("NOTRUS_TURN_PASSWORD")?.trim() ?? "";
+const CALL_TURN_SHARED_SECRET = env("NOTRUS_TURN_SHARED_SECRET")?.trim() ?? "";
+const CALL_TURN_CREDENTIAL_TTL_MS = clampNumber(
+  Number(process.env.NOTRUS_TURN_CREDENTIAL_TTL_MS || 10 * 60 * 1000),
+  60_000,
+  24 * 60 * 60 * 1000
+);
 const RATE_LIMIT_HMAC_KEY = process.env.RATE_LIMIT_HMAC_KEY || randomUUID();
 const POW_HMAC_KEY = process.env.POW_HMAC_KEY || randomUUID();
 const ENABLE_ADMIN_API = env("NOTRUS_ENABLE_ADMIN_API") === "true";
@@ -92,6 +108,22 @@ const RATE_LIMITS = {
   messagePerUser: {
     limit: Number(process.env.RATE_MESSAGE_PER_USER || 120),
     windowMs: Number(process.env.RATE_MESSAGE_PER_USER_WINDOW_MS || 60_000),
+  },
+  callSignalPerIp: {
+    limit: Number(process.env.RATE_CALL_SIGNAL_PER_IP || 180),
+    windowMs: Number(process.env.RATE_CALL_SIGNAL_PER_IP_WINDOW_MS || 60_000),
+  },
+  callSignalPerUser: {
+    limit: Number(process.env.RATE_CALL_SIGNAL_PER_USER || 90),
+    windowMs: Number(process.env.RATE_CALL_SIGNAL_PER_USER_WINDOW_MS || 60_000),
+  },
+  callIcePerIp: {
+    limit: Number(process.env.RATE_CALL_ICE_PER_IP || 120),
+    windowMs: Number(process.env.RATE_CALL_ICE_PER_IP_WINDOW_MS || 60_000),
+  },
+  callIcePerUser: {
+    limit: Number(process.env.RATE_CALL_ICE_PER_USER || 60),
+    windowMs: Number(process.env.RATE_CALL_ICE_PER_USER_WINDOW_MS || 60_000),
   },
   registerPerIp: {
     limit: Number(process.env.RATE_REGISTER_PER_IP || 18),
@@ -143,6 +175,39 @@ const CONTACT_HANDLE_INDEX = new Map();
 const MAILBOX_ROUTING = new Map();
 const MAILBOX_CAPABILITIES = new Map();
 const MAILBOX_CAPABILITY_INDEX = new Map();
+const CALL_SIGNAL_TYPES = new Set([
+  "call-offer",
+  "call-answer",
+  "call-ice-candidate",
+  "call-opaque",
+  "call-ringing",
+  "call-accepted",
+  "call-rejected",
+  "call-ended",
+  "call-busy",
+  "call-timeout",
+  "call-missed",
+  "call-renegotiate",
+  "call-media-updated",
+  "call-error",
+]);
+const CALL_TERMINAL_SIGNAL_TYPES = new Set([
+  "call-rejected",
+  "call-ended",
+  "call-busy",
+  "call-timeout",
+  "call-missed",
+  "call-error",
+]);
+const CALL_REQUIRES_ACTIVE_OFFER_TYPES = new Set([
+  "call-answer",
+  "call-ice-candidate",
+  "call-opaque",
+  "call-ringing",
+  "call-accepted",
+  "call-renegotiate",
+  "call-media-updated",
+]);
 const STATIC_ASSETS = new Map([
   [
     "/snake",
@@ -1102,6 +1167,113 @@ function isNonEmptyString(value, maxLength = 500) {
   return typeof value === "string" && value.trim().length > 0 && value.trim().length <= maxLength;
 }
 
+function clampNumber(value, min, max) {
+  if (!Number.isFinite(value)) {
+    return min;
+  }
+  return Math.min(max, Math.max(min, value));
+}
+
+function parseIceServerUrls(value, allowedProtocols, maxCount = 12) {
+  if (!isNonEmptyString(value, 8_000)) {
+    return [];
+  }
+  const allowed = new Set(allowedProtocols);
+  const seen = new Set();
+  const urls = [];
+  for (const candidate of value.split(",")) {
+    const url = candidate.trim();
+    const protocol = `${url.split(":", 1)[0]?.toLowerCase()}:`;
+    if (
+      !url ||
+      seen.has(url) ||
+      !allowed.has(protocol) ||
+      /[\u0000-\u001f\u007f\s"'<>\\]/u.test(url) ||
+      !/^(stun|stuns|turn|turns):[A-Za-z0-9._~%:@/?#[\]!$&()*+;=-]+$/u.test(url)
+    ) {
+      continue;
+    }
+    seen.add(url);
+    urls.push(url);
+    if (urls.length >= maxCount) {
+      break;
+    }
+  }
+  return urls;
+}
+
+function callTurnCredentialMode() {
+  if (CALL_TURN_URLS.length === 0) {
+    return "none";
+  }
+  if (CALL_TURN_SHARED_SECRET) {
+    return "short-lived-hmac";
+  }
+  if (CALL_TURN_USERNAME && CALL_TURN_PASSWORD) {
+    return "static";
+  }
+  return "missing-credentials";
+}
+
+function callTurnConfigured() {
+  const mode = callTurnCredentialMode();
+  return mode === "short-lived-hmac" || mode === "static";
+}
+
+function callTurnCredentialForUser(userId) {
+  const mode = callTurnCredentialMode();
+  if (mode === "short-lived-hmac") {
+    const expiresAtMs = Date.now() + CALL_TURN_CREDENTIAL_TTL_MS;
+    const expiresAtUnix = Math.floor(expiresAtMs / 1000);
+    const scopedUser = privacyScopedBucketKey("turn", userId).slice(0, 32);
+    const username = `${expiresAtUnix}:${scopedUser}`;
+    return {
+      credential: createHmac("sha1", CALL_TURN_SHARED_SECRET).update(username).digest("base64"),
+      credentialType: "password",
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      mode,
+      username,
+    };
+  }
+  if (mode === "static") {
+    return {
+      credential: CALL_TURN_PASSWORD,
+      credentialType: "password",
+      expiresAt: null,
+      mode,
+      username: CALL_TURN_USERNAME,
+    };
+  }
+  return null;
+}
+
+function callIceServerConfigForSession(session, { forceTurn = false } = {}) {
+  const iceServers = [];
+  if (!forceTurn && CALL_STUN_URLS.length > 0) {
+    iceServers.push({ urls: CALL_STUN_URLS });
+  }
+
+  const turnCredential = callTurnCredentialForUser(session.userId);
+  if (turnCredential) {
+    iceServers.push({
+      urls: CALL_TURN_URLS,
+      username: turnCredential.username,
+      credential: turnCredential.credential,
+      credentialType: turnCredential.credentialType,
+    });
+  }
+
+  return {
+    expiresAt: turnCredential?.expiresAt ?? null,
+    iceServers,
+    routingMode: forceTurn ? "turn-only" : "direct-with-turn-fallback",
+    stunConfigured: CALL_STUN_URLS.length > 0,
+    turnConfigured: Boolean(turnCredential),
+    turnCredentialMode: callTurnCredentialMode(),
+    turnCredentialTtlMs: callTurnCredentialMode() === "short-lived-hmac" ? CALL_TURN_CREDENTIAL_TTL_MS : null,
+  };
+}
+
 function isSafeAttachmentByteLength(value) {
   return (
     typeof value === "number" &&
@@ -1340,6 +1512,23 @@ function verifyRecoverySignature({ recoveryPublicJwk, signature, payload }) {
   }
 }
 
+function callSignalSignaturePayload({ callId, createdAt, encryptedPayload, eventId, kind, senderId, threadId }) {
+  return `{"callId":${JSON.stringify(callId)},"createdAt":${JSON.stringify(createdAt)},"encryptedPayload":${JSON.stringify(encryptedPayload)},"eventId":${JSON.stringify(eventId)},"kind":${JSON.stringify(kind)},"senderId":${JSON.stringify(senderId)},"threadId":${JSON.stringify(threadId)}}`;
+}
+
+function verifyUserSigningSignature({ payload, signature, user }) {
+  if (!user || !normalizePublicJwk(user.signingPublicJwk) || !isNonEmptyString(signature, 20_000)) {
+    return false;
+  }
+
+  try {
+    const keyObject = createPublicKey({ key: user.signingPublicJwk, format: "jwk" });
+    return verifySignature("sha256", Buffer.from(payload, "utf8"), keyObject, Buffer.from(signature, "base64"));
+  } catch {
+    return false;
+  }
+}
+
 function sanitizeMlsKeyPackage(bundle) {
   if (
     !bundle ||
@@ -1480,7 +1669,51 @@ function normalizeThreadRecord(thread) {
           ratchetPublicJwk: normalizePublicJwk(message.ratchetPublicJwk),
         }))
       : [],
+    callSignals: Array.isArray(thread.callSignals)
+      ? thread.callSignals.map(normalizeCallSignalRecord).filter(Boolean)
+      : [],
     attachments: Array.isArray(thread.attachments) ? thread.attachments.map(normalizeAttachmentRecord) : [],
+  };
+}
+
+function normalizeCallSignalRecord(signal) {
+  if (!signal || typeof signal !== "object") {
+    return null;
+  }
+  const eventId = isSafeObjectKey(signal.eventId ?? signal.id, 120) ? String(signal.eventId ?? signal.id).trim() : "";
+  const callId = isSafeObjectKey(signal.callId, 120) ? signal.callId.trim() : "";
+  const threadId = isSafeObjectKey(signal.threadId, 120) ? signal.threadId.trim() : "";
+  const senderId = isSafeObjectKey(signal.senderId, 120) ? signal.senderId.trim() : "";
+  const kind = isNonEmptyString(signal.kind, 80) ? signal.kind.trim() : "";
+  const createdAt = isNonEmptyString(signal.createdAt, 60) ? signal.createdAt.trim() : "";
+  const encryptedPayload = isNonEmptyString(signal.encryptedPayload, CALL_SIGNAL_MAX_PAYLOAD_BYTES)
+    ? signal.encryptedPayload.trim()
+    : "";
+  const signature = isNonEmptyString(signal.signature, 20_000) ? signal.signature.trim() : "";
+
+  if (
+    !eventId ||
+    !callId ||
+    !threadId ||
+    !senderId ||
+    !CALL_SIGNAL_TYPES.has(kind) ||
+    !createdAt ||
+    Number.isNaN(new Date(createdAt).getTime()) ||
+    !encryptedPayload ||
+    !signature
+  ) {
+    return null;
+  }
+
+  return {
+    callId,
+    createdAt,
+    encryptedPayload,
+    eventId,
+    kind,
+    senderId,
+    signature,
+    threadId,
   };
 }
 
@@ -2170,8 +2403,12 @@ function sanitizeAttachmentRecord(attachment, { senderId, threadId }) {
     return null;
   }
 
-  const attachmentSenderId = isNonEmptyString(attachment.senderId, 120) ? attachment.senderId.trim() : senderId;
-  const attachmentThreadId = isNonEmptyString(attachment.threadId, 160) ? attachment.threadId.trim() : threadId;
+  if (!isNonEmptyString(attachment.senderId, 120) || !isNonEmptyString(attachment.threadId, 160)) {
+    return null;
+  }
+
+  const attachmentSenderId = attachment.senderId.trim();
+  const attachmentThreadId = attachment.threadId.trim();
 
   if (attachmentSenderId !== senderId || attachmentThreadId !== threadId) {
     return null;
@@ -2385,6 +2622,29 @@ function sortByDateAscending(left, right) {
   return new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime();
 }
 
+function sortCallSignalsForState(left, right) {
+  const timeDelta = new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime();
+  if (timeDelta !== 0) {
+    return timeDelta;
+  }
+  const priority = (kind) => {
+    if (kind === "call-error") return 90;
+    if (CALL_TERMINAL_SIGNAL_TYPES.has(kind)) return 85;
+    if (kind === "call-answer") return 80;
+    if (kind === "call-ice-candidate") return 75;
+    if (kind === "call-opaque") return 74;
+    if (kind === "call-accepted") return 70;
+    if (kind === "call-ringing") return 60;
+    if (kind === "call-offer") return 50;
+    return 0;
+  };
+  const priorityDelta = priority(left.kind) - priority(right.kind);
+  if (priorityDelta !== 0) {
+    return priorityDelta;
+  }
+  return String(left.eventId).localeCompare(String(right.eventId));
+}
+
 function isExpired(isoString, retentionMs) {
   const timestamp = new Date(isoString).getTime();
   if (Number.isNaN(timestamp)) {
@@ -2411,6 +2671,13 @@ function pruneExpiredArtifacts() {
         }
       }
       thread.attachments = keptAttachments;
+      mutated = true;
+    }
+
+    const callSignals = Array.isArray(thread.callSignals) ? thread.callSignals : [];
+    const keptCallSignals = callSignals.filter((signal) => !isExpired(signal.createdAt, CALL_SIGNAL_RETENTION_MS));
+    if (keptCallSignals.length !== callSignals.length) {
+      thread.callSignals = keptCallSignals;
       mutated = true;
     }
   }
@@ -2607,6 +2874,10 @@ function sanitizeThreadForUser(thread, userId, options = {}) {
     readReceipts: Object.values(thread.readReceipts ?? {})
       .filter((receipt) => thread.participantIds.includes(receipt.userId))
       .sort((left, right) => left.userId.localeCompare(right.userId)),
+    callSignals: (thread.callSignals ?? [])
+      .filter((signal) => thread.participantIds.includes(signal.senderId))
+      .map((signal) => ({ ...signal }))
+      .sort(sortByDateAscending),
     messages: [...thread.messages]
       .map((message) => ({
         ...message,
@@ -4224,6 +4495,7 @@ async function handleCreateThread(request, response, options = {}) {
     participantIds: dedupedParticipants,
     envelopes: sanitizedEnvelopes.sort(sortByDateAscending),
     attachments: [],
+    callSignals: [],
     deliveryReceipts: {},
     messages: [],
     readReceipts: {},
@@ -4489,7 +4761,12 @@ async function handleUploadAttachment(request, response, threadId, options = {})
 
   const attachment = sanitizeAttachmentRecord(body, { senderId, threadId });
   if (!attachment) {
-    sendError(request, response, 400, "Encrypted attachments must include a valid legacy ciphertext or a valid chunked manifest.");
+    sendError(
+      request,
+      response,
+      400,
+      "Encrypted attachments must include senderId, threadId, createdAt, iv, ciphertext, sha256, and byteLength, or a valid chunked encrypted attachment manifest."
+    );
     return;
   }
 
@@ -5307,6 +5584,156 @@ async function handlePostMailboxReadReceipt(request, response, mailboxHandle) {
   sendJson(request, response, 200, { ok: true });
 }
 
+async function handlePostMailboxCallSignal(request, response, mailboxHandle) {
+  if (!ENABLE_CALL_SIGNALING) {
+    sendError(request, response, 404, "Call signaling is disabled on this relay.");
+    return;
+  }
+
+  pruneExpiredArtifacts();
+  const capability = requireMailboxCapability(request, response, mailboxHandle);
+  if (!capability) {
+    return;
+  }
+
+  const thread = getStoredThread(capability.threadId);
+  if (!thread) {
+    sendError(request, response, 404, "Thread not found.");
+    return;
+  }
+  if (!thread.participantIds.includes(capability.userId)) {
+    sendError(request, response, 403, "Only participants may signal calls in this thread.");
+    return;
+  }
+
+  if (
+    !enforceRateLimits(
+      request,
+      response,
+      [
+        { config: RATE_LIMITS.callSignalPerIp, key: privacyPreservingRateLimitKey(getRequestIp(request)), scope: "call-signal-ip" },
+        { config: RATE_LIMITS.callSignalPerUser, key: mailboxBucketKey(capability, "call-signal"), scope: "call-signal-capability" },
+      ],
+      "Call signaling"
+    )
+  ) {
+    return;
+  }
+
+  const body = await readJsonBody(request, { maxBytes: CALL_SIGNAL_MAX_PAYLOAD_BYTES + 50_000 });
+  const eventId = isSafeObjectKey(body.eventId ?? body.id, 120) ? String(body.eventId ?? body.id).trim() : "";
+  const callId = isSafeObjectKey(body.callId, 120) ? body.callId.trim() : "";
+  const kind = isNonEmptyString(body.kind, 80) ? body.kind.trim() : "";
+  const createdAt = isNonEmptyString(body.createdAt, 60) ? body.createdAt.trim() : "";
+  const encryptedPayload = isNonEmptyString(body.encryptedPayload, CALL_SIGNAL_MAX_PAYLOAD_BYTES)
+    ? body.encryptedPayload.trim()
+    : "";
+  const signature = isNonEmptyString(body.signature, 20_000) ? body.signature.trim() : "";
+
+  if (!eventId || !callId || !CALL_SIGNAL_TYPES.has(kind) || !createdAt || Number.isNaN(new Date(createdAt).getTime())) {
+    sendError(request, response, 400, "Call signaling requires a valid event id, call id, kind, and timestamp.");
+    return;
+  }
+
+  const createdAtMs = new Date(createdAt).getTime();
+  if (createdAtMs < Date.now() - CALL_SIGNAL_RETENTION_MS || createdAtMs > Date.now() + 120_000) {
+    sendError(request, response, 400, "Call signaling events must be fresh.");
+    return;
+  }
+
+  if (!encryptedPayload || !signature) {
+    sendError(request, response, 400, "Call signaling must include an opaque encrypted payload and sender signature.");
+    return;
+  }
+
+  thread.callSignals = Array.isArray(thread.callSignals) ? thread.callSignals : [];
+  if (thread.callSignals.some((signal) => signal.eventId === eventId)) {
+    sendError(request, response, 409, "Call signaling event was already accepted.");
+    return;
+  }
+
+  const callSignalsForSession = thread.callSignals.filter((signal) => signal.callId === callId);
+  const latestCallSignal = callSignalsForSession.slice().sort(sortCallSignalsForState).at(-1);
+  const hasOffer = callSignalsForSession.some((signal) => signal.kind === "call-offer");
+  if (
+    latestCallSignal &&
+    CALL_TERMINAL_SIGNAL_TYPES.has(latestCallSignal.kind) &&
+    !CALL_TERMINAL_SIGNAL_TYPES.has(kind)
+  ) {
+    sendError(request, response, 409, "This call session is already closed.");
+    return;
+  }
+  if (CALL_REQUIRES_ACTIVE_OFFER_TYPES.has(kind) && !hasOffer) {
+    sendError(request, response, 409, "This call invite is not active.");
+    return;
+  }
+  if (kind === "call-offer" && callSignalsForSession.length > 0) {
+    sendError(request, response, 409, "Call identifiers cannot be reused.");
+    return;
+  }
+
+  const signal = {
+    callId,
+    createdAt,
+    encryptedPayload,
+    eventId,
+    kind,
+    senderId: capability.userId,
+    signature,
+    threadId: thread.id,
+  };
+  const sender = getStoredUser(capability.userId);
+  const signaturePayload = callSignalSignaturePayload(signal);
+  if (!verifyUserSigningSignature({ payload: signaturePayload, signature, user: sender })) {
+    sendError(request, response, 403, "Call signaling signature was invalid.");
+    return;
+  }
+
+  thread.callSignals.push(signal);
+  thread.callSignals.sort(sortByDateAscending);
+  await queuePersist();
+  broadcastSync(thread.participantIds.filter((userId) => userId !== capability.userId), "call-sync-required", thread.id);
+  sendJson(request, response, 201, { callId, eventId, ok: true });
+}
+
+async function handleCallIceServers(request, response, url) {
+  if (!ENABLE_CALL_SIGNALING) {
+    sendError(request, response, 404, "Calls are disabled on this relay.");
+    return;
+  }
+
+  const session = requireSessionCapability(request, response);
+  if (!session) {
+    return;
+  }
+
+  if (
+    !enforceRateLimits(
+      request,
+      response,
+      [
+        { config: RATE_LIMITS.callIcePerIp, key: privacyPreservingRateLimitKey(getRequestIp(request)), scope: "call-ice-ip" },
+        { config: RATE_LIMITS.callIcePerUser, key: sessionBucketKey(session, "call-ice"), scope: "call-ice-session" },
+      ],
+      "Call ICE configuration"
+    )
+  ) {
+    return;
+  }
+
+  const routing = (url.searchParams.get("routing") ?? url.searchParams.get("mode") ?? "").trim().toLowerCase();
+  const forceTurn = routing === "turn-only" || routing === "force-turn" || url.searchParams.get("forceTurn") === "true";
+  if (forceTurn && !callTurnConfigured()) {
+    sendError(request, response, 503, "TURN-only call routing requires a configured TURN server with credentials.");
+    return;
+  }
+
+  sendJson(request, response, 200, {
+    ok: true,
+    ...callIceServerConfigForSession(session, { forceTurn }),
+  });
+}
+
 async function handleUploadMailboxAttachment(request, response, mailboxHandle) {
   const capability = requireMailboxCapability(request, response, mailboxHandle);
   if (!capability) {
@@ -5398,6 +5825,10 @@ async function requestListener(request, response) {
           syncPerIp: RATE_LIMITS.syncPerIp.limit,
           threadPerIp: RATE_LIMITS.threadPerIp.limit,
           threadPerUser: RATE_LIMITS.threadPerUser.limit,
+          callIcePerIp: RATE_LIMITS.callIcePerIp.limit,
+          callIcePerUser: RATE_LIMITS.callIcePerUser.limit,
+          callSignalPerIp: RATE_LIMITS.callSignalPerIp.limit,
+          callSignalPerUser: RATE_LIMITS.callSignalPerUser.limit,
         },
         integritySignals: integrityRiskSummary(),
         attestation: {
@@ -5417,6 +5848,21 @@ async function requestListener(request, response) {
           routineRequestShape: "capability-token + mailbox handle + encrypted blob",
           sessionBootstrap: "registration/bootstrap only",
         },
+        calls: {
+          enabled: ENABLE_VOICE_CALLS,
+          iceServerEndpoint: "/api/calls/ice-servers",
+          maxDurationMs: CALL_MAX_DURATION_MS > 0 ? CALL_MAX_DURATION_MS : null,
+          maxSignalPayloadBytes: CALL_SIGNAL_MAX_PAYLOAD_BYTES,
+          retentionMs: CALL_SIGNAL_RETENTION_MS,
+          signalingEnabled: ENABLE_CALL_SIGNALING,
+          signalingProtocolVersion: "notrus-call-signaling-v1",
+          stunConfigured: CALL_STUN_URLS.length > 0,
+          turnConfigured: callTurnConfigured(),
+          turnCredentialMode: callTurnCredentialMode(),
+          turnCredentialTtlMs: callTurnCredentialMode() === "short-lived-hmac" ? CALL_TURN_CREDENTIAL_TTL_MS : null,
+          videoEnabled: ENABLE_VIDEO_CALLS,
+          voiceEnabled: ENABLE_VOICE_CALLS,
+        },
         adminApi: {
           enabled: ENABLE_ADMIN_API && Boolean(ADMIN_API_TOKEN),
           mode: ENABLE_ADMIN_API ? "token-header" : "disabled",
@@ -5425,6 +5871,11 @@ async function requestListener(request, response) {
         users: Object.keys(store.users).length,
         threads: Object.keys(store.threads).length,
       });
+      return;
+    }
+
+    if (request.method === "GET" && pathname === "/api/calls/ice-servers") {
+      await handleCallIceServers(request, response, url);
       return;
     }
 
@@ -5575,6 +6026,12 @@ async function requestListener(request, response) {
     const mailboxReadReceiptMatch = pathname.match(/^\/api\/mailboxes\/([^/]+)\/read-receipts$/);
     if (request.method === "POST" && mailboxReadReceiptMatch) {
       await handlePostMailboxReadReceipt(request, response, decodeURIComponent(mailboxReadReceiptMatch[1]));
+      return;
+    }
+
+    const mailboxCallSignalMatch = pathname.match(/^\/api\/mailboxes\/([^/]+)\/call-signals$/);
+    if (request.method === "POST" && mailboxCallSignalMatch) {
+      await handlePostMailboxCallSignal(request, response, decodeURIComponent(mailboxCallSignalMatch[1]));
       return;
     }
 

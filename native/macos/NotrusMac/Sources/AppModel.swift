@@ -1,4 +1,6 @@
 import CryptoKit
+import AVFoundation
+import AppKit
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -10,6 +12,24 @@ private struct PreparedThreadCreation {
     let protocolName: String
     let threadId: String
     let updatedIdentity: LocalIdentity?
+}
+
+private extension String {
+    var isRingRtcTransportKind: Bool {
+        self == "call-offer" ||
+            self == "call-answer" ||
+            self == "call-ice-candidate" ||
+            self == "call-opaque"
+    }
+}
+
+private struct PendingAttachmentChunkUpload {
+    let attachmentId: String
+    let chunkFiles: [SealedAttachmentChunkFile]
+    let initialMailboxHandle: String
+    let initialDeliveryCapability: String
+    let tempDirectory: URL
+    let threadId: String
 }
 
 private struct StandardsMlsFanoutRecipient: Codable {
@@ -66,6 +86,11 @@ final class AppModel: ObservableObject {
     private static let mlsFanoutEnvelopeFormat = "notrus-mls-signal-fanout-v1"
     private static let mlsFanoutGroupPrefix = "fanout-signal:"
     private static let maxGroupMembers = 32
+    private static let normalModeLiveSyncDebounceNs: UInt64 = 85_000_000
+    private static let privacyModeLiveSyncDebounceNs: UInt64 = 360_000_000
+    private static let backgroundSecurityRefreshInterval: TimeInterval = 45
+    private static let callSignalingOnlyMediaStatus =
+        "Encrypted call signaling is active. Native voice media negotiation is ready."
 
     @Published var relayOrigin: String
     @Published var witnessOriginsText: String
@@ -75,6 +100,13 @@ final class AppModel: ObservableObject {
     @Published var macNotificationsEnabled: Bool
     @Published var macNotificationContentVisibility: MacNotificationContentVisibility
     @Published var macNotificationGroupPreviewEnabled: Bool
+    @Published var callsEnabled: Bool
+    @Published var callsContactsOnly: Bool
+    @Published var callsVerifiedOnly: Bool
+    @Published var callsForceTurnInPrivacyMode: Bool
+    @Published var activeCall: ActiveCallState?
+    @Published var microphonePermissionStatus = "unknown"
+    @Published var callRingtoneEnabled: Bool
     @Published var hapticFeedbackEnabled: Bool
     @Published var contactSecurityState = ContactSecurityState(version: 1, contacts: [:], events: [])
     @Published var localProfiles: [LocalIdentity] = []
@@ -89,6 +121,10 @@ final class AppModel: ObservableObject {
     @Published var archivedThreads: [ConversationThread] = []
     @Published var selectedThreadID: String? {
         didSet {
+            if oldValue != selectedThreadID {
+                draftText = ""
+                pendingAttachments = []
+            }
             UserDefaults.standard.set(selectedThreadID, forKey: selectedThreadKey)
             Task { @MainActor [weak self] in
                 await self?.sendReadReceiptForSelectedThread()
@@ -128,8 +164,14 @@ final class AppModel: ObservableObject {
     private let macNotificationsEnabledKey = "NotrusMac.notificationsEnabled"
     private let macNotificationContentVisibilityKey = "NotrusMac.notificationContentVisibility"
     private let macNotificationGroupPreviewEnabledKey = "NotrusMac.notificationGroupPreviewEnabled"
+    private let callsEnabledKey = "NotrusMac.callsEnabled"
+    private let callsContactsOnlyKey = "NotrusMac.callsContactsOnly"
+    private let callsVerifiedOnlyKey = "NotrusMac.callsVerifiedOnly"
+    private let callsForceTurnInPrivacyModeKey = "NotrusMac.callsForceTurnInPrivacyMode"
+    private let callRingtoneEnabledKey = "NotrusMac.callRingtoneEnabled"
     private let hapticFeedbackKey = "NotrusMac.hapticFeedbackEnabled"
     private let selectedThreadKey = "NotrusMac.selectedThreadID"
+    private let locallyClosedCallIdsKey = "NotrusMac.locallyClosedCallIds"
     private let groupEpochRotationInterval = 12
     private let configuredProtocolPolicy = ProtocolPolicyMode(
         rawValue: ProcessInfo.processInfo.environment["NOTRUS_PROTOCOL_POLICY"] ?? ""
@@ -157,11 +199,21 @@ final class AppModel: ObservableObject {
     private var liveEventsTask: Task<Void, Never>?
     private var liveEventsSessionToken: String?
     private var liveEventsOrigin: String?
+    private var liveEventsConnected = false
     private var liveSyncDebounceTask: Task<Void, Never>?
     private var livePollingTask: Task<Void, Never>?
     private var livePollingSessionToken: String?
     private var livePollingOrigin: String?
     private var liveSyncInFlight = false
+    private var liveSyncNeedsFollowUp = false
+    private var backgroundSecurityRefreshTask: Task<Void, Never>?
+    private var lastBackgroundSecurityRefreshAt: Date?
+    private var callTimeoutTask: Task<Void, Never>?
+    private var callCueTask: Task<Void, Never>?
+    private let callMediaEngine = NotrusCallMediaEngine()
+    private var locallyClosedCallIds: Set<String>
+    private var processedCallTransportEventIds: Set<String> = []
+    private var liveCallDeliveryActivity: NSObjectProtocol?
     private var macAppActive = true
     private var notificationKnownMessageIdsByThread: [String: Set<String>] = [:]
     private var notificationStatePrimed = false
@@ -186,11 +238,24 @@ final class AppModel: ObservableObject {
             rawValue: UserDefaults.standard.string(forKey: macNotificationContentVisibilityKey) ?? ""
         ) ?? .hidden
         self.macNotificationGroupPreviewEnabled = UserDefaults.standard.bool(forKey: macNotificationGroupPreviewEnabledKey)
+        self.callsEnabled = UserDefaults.standard.object(forKey: callsEnabledKey) as? Bool ?? false
+        self.callsContactsOnly = UserDefaults.standard.object(forKey: callsContactsOnlyKey) as? Bool ?? true
+        self.callsVerifiedOnly = UserDefaults.standard.object(forKey: callsVerifiedOnlyKey) as? Bool ?? false
+        self.callsForceTurnInPrivacyMode = UserDefaults.standard.object(forKey: callsForceTurnInPrivacyModeKey) as? Bool ?? true
+        self.callRingtoneEnabled = UserDefaults.standard.object(forKey: callRingtoneEnabledKey) as? Bool ?? true
         self.hapticFeedbackEnabled = UserDefaults.standard.object(forKey: hapticFeedbackKey) as? Bool ?? true
         self.selectedThreadID = UserDefaults.standard.string(forKey: selectedThreadKey)
+        self.locallyClosedCallIds = Set(UserDefaults.standard.stringArray(forKey: locallyClosedCallIdsKey) ?? [])
         self.transparencyPins = Self.loadPinnedHeads()
         self.transparencySignerPins = Self.loadPinnedSignerKeys()
+        callMediaEngine.statusHandler = { [weak self] status in
+            Task { @MainActor [weak self] in
+                guard let self, let call = self.activeCall else { return }
+                self.activeCall = call.copy(mediaStatus: status)
+            }
+        }
         refreshLocalDeviceInventory()
+        refreshMicrophonePermissionStatus()
     }
 
     var contacts: [RelayUser] {
@@ -831,12 +896,254 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func persistCallPreferences() {
+        if !callsEnabled {
+            activeCall = nil
+            stopCallCue()
+            callTimeoutTask?.cancel()
+        }
+        UserDefaults.standard.set(callsEnabled, forKey: callsEnabledKey)
+        UserDefaults.standard.set(callsContactsOnly, forKey: callsContactsOnlyKey)
+        UserDefaults.standard.set(callsVerifiedOnly, forKey: callsVerifiedOnlyKey)
+        UserDefaults.standard.set(callsForceTurnInPrivacyMode, forKey: callsForceTurnInPrivacyModeKey)
+        UserDefaults.standard.set(callRingtoneEnabled, forKey: callRingtoneEnabledKey)
+    }
+
+    func startVoiceCall(thread: ConversationThread) async {
+        guard let identity = currentIdentity else {
+            errorMessage = "Choose a local Mac profile before starting a call."
+            return
+        }
+        if let existingCall = activeCall,
+           !terminalCallPhases.contains(existingCall.phase) {
+            errorMessage = "Finish the current call before starting another one."
+            return
+        }
+        guard let remote = callRemoteParticipant(in: thread, currentUserId: identity.id) else {
+            errorMessage = "Voice calls are currently limited to one-to-one conversations."
+            return
+        }
+        if let rejection = callPreflightRejection(thread: thread, currentUserId: identity.id, remote: remote) {
+            errorMessage = rejection
+            return
+        }
+        guard await ensureMicrophonePermissionForCall(thread: thread, identity: identity, remote: remote, direction: .outgoing) else {
+            return
+        }
+        let now = ISO8601DateFormatter().string(from: Date())
+        let callId = UUID().uuidString.lowercased()
+        forgetLocallyClosedCall(callId)
+        let mediaStatus = callMediaEngine.startLocalAudio(muted: false)
+        activeCall = ActiveCallState(
+            callId: callId,
+            threadId: thread.id,
+            remoteUserId: remote.id,
+            remoteName: remote.displayName.isEmpty ? remote.username : remote.displayName,
+            direction: .outgoing,
+            phase: .calling,
+            startedAt: now,
+            updatedAt: now,
+            mediaStatus: mediaStatus,
+            routingStatus: "Preparing encrypted call signaling..."
+        )
+        statusMessage = "Starting encrypted voice call signaling..."
+        errorMessage = nil
+        scheduleCallTimeout(callId: callId)
+        playCallCueIfEnabled(incoming: false)
+        do {
+            let routingStatus = try await postCallSignal(
+                thread: thread,
+                identity: identity,
+                callId: callId,
+                kind: "call-offer",
+                action: "voice-offer"
+            )
+            if activeCall?.callId == callId {
+                activeCall = activeCall?.copy(
+                    phase: .ringing,
+                    updatedAt: ISO8601DateFormatter().string(from: Date()),
+                    routingStatus: routingStatus
+                )
+            }
+            statusMessage = "Encrypted call offer sent to \(remote.displayName.isEmpty ? remote.username : remote.displayName)."
+        } catch {
+            if activeCall?.callId == callId {
+                activeCall = activeCall?.copy(
+                    phase: .failed,
+                    updatedAt: ISO8601DateFormatter().string(from: Date()),
+                    routingStatus: "Call signaling failed."
+                )
+            }
+            stopCallCue()
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func acceptActiveCall() async {
+        guard let requestedCall = activeCall, currentIdentity != nil else { return }
+        do {
+            try await sync(automatic: true)
+        } catch {
+            errorMessage = "Could not refresh call state before answering. Sync and try again."
+            return
+        }
+        guard let call = activeCall, call.callId == requestedCall.callId, let identity = currentIdentity else { return }
+        guard let thread = (threads + archivedThreads).first(where: { $0.id == call.threadId }) else { return }
+        if let staleReason = staleIncomingCallReason(call: call, thread: thread, identityId: identity.id) {
+            rememberLocallyClosedCall(call.callId)
+            callTimeoutTask?.cancel()
+            stopCallCue()
+            callMediaEngine.stopLocalAudio()
+            activeCall = call.copy(
+                phase: .ended,
+                updatedAt: ISO8601DateFormatter().string(from: Date()),
+                routingStatus: staleReason == "expired" ?
+                    "This call invite expired before it was answered." :
+                    "This call was already closed by the other device."
+            )
+            errorMessage = "This call session is no longer active."
+            return
+        }
+        guard await ensureMicrophonePermissionForCall(thread: thread, identity: identity) else {
+            return
+        }
+        let mediaStatus = callMediaEngine.startLocalAudio(muted: call.muted)
+        let acceptedAt = ISO8601DateFormatter().string(from: Date())
+        stopCallCue()
+        activeCall = call.copy(
+            phase: .signalingReady,
+            updatedAt: acceptedAt,
+            connectedAt: acceptedAt,
+            mediaStatus: mediaStatus,
+            routingStatus: "Accepting encrypted call signaling..."
+        )
+        do {
+            let routingStatus = try await postCallSignal(
+                thread: thread,
+                identity: identity,
+                callId: call.callId,
+                kind: "call-accepted",
+                action: "voice-accepted"
+            )
+            if activeCall?.callId == call.callId {
+                activeCall = activeCall?.copy(
+                    phase: .signalingReady,
+                    updatedAt: ISO8601DateFormatter().string(from: Date()),
+                    connectedAt: activeCall?.connectedAt ?? acceptedAt,
+                    routingStatus: routingStatus
+                )
+            }
+            statusMessage = "Encrypted call signaling accepted."
+            errorMessage = nil
+            do {
+                let refreshedThread = (threads + archivedThreads).first(where: { $0.id == call.threadId }) ?? thread
+                let answerRoutingStatus = try await postCallSignal(
+                    thread: refreshedThread,
+                    identity: identity,
+                    callId: call.callId,
+                    kind: "call-answer",
+                    action: "voice-answer"
+                )
+                if activeCall?.callId == call.callId {
+                    activeCall = activeCall?.copy(
+                        updatedAt: ISO8601DateFormatter().string(from: Date()),
+                        routingStatus: answerRoutingStatus
+                    )
+                }
+            } catch {
+                rememberLocallyClosedCall(call.callId)
+                callMediaEngine.stopLocalAudio()
+                stopCallCue()
+                activeCall = activeCall?.copy(
+                    phase: .failed,
+                    updatedAt: ISO8601DateFormatter().string(from: Date()),
+                    routingStatus: "Call media answer failed."
+                )
+                errorMessage = error.localizedDescription
+                postTerminalCallSignalIfPossible(
+                    thread: thread,
+                    callId: call.callId,
+                    kind: "call-error",
+                    action: "voice-error"
+                )
+            }
+        } catch {
+            rememberLocallyClosedCall(call.callId)
+            callTimeoutTask?.cancel()
+            callMediaEngine.stopLocalAudio()
+            stopCallCue()
+            if activeCall?.callId == call.callId {
+                activeCall = activeCall?.copy(
+                    phase: .ended,
+                    updatedAt: ISO8601DateFormatter().string(from: Date()),
+                    routingStatus: "This call session is no longer active."
+                )
+            }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func declineActiveCall() async {
+        await endOrRejectActiveCall(kind: "call-rejected", action: "voice-rejected", finalPhase: .ended)
+    }
+
+    func endActiveCall() async {
+        await endOrRejectActiveCall(kind: "call-ended", action: "voice-ended", finalPhase: .ended)
+    }
+
+    func dismissActiveCall() {
+        if let call = activeCall {
+            rememberLocallyClosedCall(call.callId)
+        }
+        callTimeoutTask?.cancel()
+        stopCallCue()
+        callMediaEngine.stopLocalAudio()
+        activeCall = nil
+        errorMessage = nil
+    }
+
+    func toggleActiveCallMuted() {
+        guard var call = activeCall else { return }
+        call.muted.toggle()
+        callMediaEngine.setMuted(call.muted)
+        activeCall = call
+    }
+
+    func toggleActiveCallSpeaker() {
+        guard var call = activeCall else { return }
+        call.speakerEnabled.toggle()
+        activeCall = call
+    }
+
+    func refreshMicrophonePermissionStatus() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            microphonePermissionStatus = "granted"
+        case .notDetermined:
+            microphonePermissionStatus = "not requested"
+        case .denied, .restricted:
+            microphonePermissionStatus = "denied"
+        @unknown default:
+            microphonePermissionStatus = "unknown"
+        }
+    }
+
+    func openMicrophonePrivacySettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
     func persistHapticFeedbackPreference() {
         UserDefaults.standard.set(hapticFeedbackEnabled, forKey: hapticFeedbackKey)
     }
 
     func setMacAppActive(_ active: Bool) {
         macAppActive = active
+        if active {
+            refreshMicrophonePermissionStatus()
+        }
     }
 
     func persistMacNotificationPreferences() {
@@ -935,6 +1242,38 @@ final class AppModel: ObservableObject {
 
         let request = UNNotificationRequest(
             identifier: "notrus-\(thread.id)-\(message.id)",
+            content: content,
+            trigger: nil
+        )
+        try? await UNUserNotificationCenter.current().add(request)
+    }
+
+    private func postMacCallNotification(call: ActiveCallState, missed: Bool = false) async {
+        guard macNotificationsEnabled else { return }
+        guard await ensureMacNotificationPermission() else { return }
+
+        let content = UNMutableNotificationContent()
+        let effectiveVisibility: MacNotificationContentVisibility = privacyModeEnabled ? .hidden : macNotificationContentVisibility
+        let callerText = effectiveVisibility == .hidden ? "Notrus call" : call.remoteName
+        if missed {
+            content.title = effectiveVisibility == .hidden ? "Missed Notrus call" : "Missed call from \(callerText)"
+            content.body = "Open Notrus to view call history."
+        } else if call.direction == .incoming {
+            content.title = effectiveVisibility == .hidden ? "Incoming Notrus call" : "Incoming call from \(callerText)"
+            content.body = "Answer or decline the encrypted voice call."
+            content.categoryIdentifier = "notrus-call"
+        } else {
+            content.title = effectiveVisibility == .hidden ? "Notrus call" : "Calling \(callerText)"
+            content.body = call.routingStatus
+        }
+        content.sound = callRingtoneEnabled ? .default : nil
+        content.userInfo = [
+            "threadId": call.threadId,
+            "callId": call.callId,
+        ]
+
+        let request = UNNotificationRequest(
+            identifier: "notrus-call-\(call.callId)-\(missed ? "missed" : call.phase.rawValue)",
             content: content,
             trigger: nil
         )
@@ -1144,31 +1483,32 @@ final class AppModel: ObservableObject {
         relayProtocolPolicy = health.protocolPolicy
         await applyPrivacyDelayIfEnabled(.sync)
         let payload = try await client.sync()
-        let transparencySnapshot = try await client.transparency()
-        let deviceSnapshot = try await client.securityDevices()
+        let refreshSecurityInline = !automatic || transparency == .empty
+        let transparencySnapshot = refreshSecurityInline ? try await client.transparency() : nil
+        let deviceSnapshot = refreshSecurityInline ? try await client.securityDevices() : nil
         let directory = payload.users.sorted { $0.username < $1.username }
         let lookup = directory.reduce(into: [String: RelayUser]()) { partial, user in
             partial[user.id] = user
         }
-        transparency = try await verifyTransparency(
-            entryCount: transparencySnapshot.entryCount ?? transparencySnapshot.transparencyEntries?.count ?? 0,
-            entries: transparencySnapshot.transparencyEntries ?? [],
-            expectedHead: transparencySnapshot.transparencyHead,
-            expectedSignature: transparencySnapshot.transparencySignature,
-            signer: transparencySnapshot.transparencySigner
-        )
+        if let transparencySnapshot {
+            transparency = try await verifyTransparency(
+                entryCount: transparencySnapshot.entryCount ?? transparencySnapshot.transparencyEntries?.count ?? 0,
+                entries: transparencySnapshot.transparencyEntries ?? [],
+                expectedHead: transparencySnapshot.transparencyHead,
+                expectedSignature: transparencySnapshot.transparencySignature,
+                signer: transparencySnapshot.transparencySigner
+            )
+        }
         contactSecurityState = reconcileContactSecurityState(users: directory, identity: identity)
 
         let decryptedThreads = try payload.threads
             .compactMap { thread -> ConversationThread? in
-                if isLocallyDeleted(threadRecords[thread.id]) {
-                    return nil
-                }
                 return try materialize(thread: thread, usersById: lookup, identity: &identity)
             }
             .sorted(by: sortConversationThreads)
-        let visibleThreads = decryptedThreads.filter { !isArchived(threadRecords[$0.id]) }
-        let archived = decryptedThreads.filter { isArchived(threadRecords[$0.id]) }
+        let listableThreads = decryptedThreads.filter { shouldListThread($0) }
+        let visibleThreads = listableThreads.filter { !isArchived(threadRecords[$0.id]) }
+        let archived = listableThreads.filter { isArchived(threadRecords[$0.id]) }
 
         await postMacNotificationsIfNeeded(for: decryptedThreads, identityId: identity.id)
 
@@ -1180,11 +1520,17 @@ final class AppModel: ObservableObject {
 
         publishIfChanged(\.users, directory)
         publishIfChanged(\.currentUser, lookup[identity.id])
-        publishIfChanged(\.linkedDevices, deviceSnapshot.devices.sorted { $0.updatedAt > $1.updatedAt })
-        publishIfChanged(\.linkedDeviceEvents, deviceSnapshot.deviceEvents.sorted { $0.createdAt > $1.createdAt })
+        if let deviceSnapshot {
+            publishIfChanged(\.linkedDevices, deviceSnapshot.devices.sorted { $0.updatedAt > $1.updatedAt })
+            publishIfChanged(\.linkedDeviceEvents, deviceSnapshot.deviceEvents.sorted { $0.createdAt > $1.createdAt })
+        }
         publishIfChanged(\.threads, visibleThreads)
         publishIfChanged(\.archivedThreads, archived)
+        reconcileCallSignals(threads: visibleThreads + archived, identityId: identity.id)
         lastSuccessfulSyncAt = NotrusCrypto.isoNow()
+        if !refreshSecurityInline {
+            scheduleBackgroundSecurityRefresh()
+        }
 
         if selectedThreadID == nil {
             selectedThreadID = visibleThreads.first?.id
@@ -1230,6 +1576,12 @@ final class AppModel: ObservableObject {
         liveEventsOrigin = origin
         liveEventsSessionToken = sessionToken
         liveSyncStatus = "Live sync connecting..."
+        if liveCallDeliveryActivity == nil {
+            liveCallDeliveryActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated],
+                reason: "Notrus live call delivery"
+            )
+        }
         startLivePollingIfPossible(origin: origin, sessionToken: sessionToken)
 
         liveEventsTask = Task.detached { [weak self] in
@@ -1244,6 +1596,7 @@ final class AppModel: ObservableObject {
                         }
                         await self?.scheduleLiveSyncFromEvent()
                     }
+                    await self?.noteLiveEventsStreamClosed()
                     reconnectDelayNs = 1_200_000_000
                 } catch {
                     if Task.isCancelled {
@@ -1263,12 +1616,19 @@ final class AppModel: ObservableObject {
         liveEventsTask = nil
         liveEventsSessionToken = nil
         liveEventsOrigin = nil
+        liveEventsConnected = false
         liveSyncDebounceTask?.cancel()
         liveSyncDebounceTask = nil
         livePollingTask?.cancel()
         livePollingTask = nil
         livePollingSessionToken = nil
         livePollingOrigin = nil
+        liveSyncInFlight = false
+        liveSyncNeedsFollowUp = false
+        if let liveCallDeliveryActivity {
+            ProcessInfo.processInfo.endActivity(liveCallDeliveryActivity)
+            self.liveCallDeliveryActivity = nil
+        }
     }
 
     private func startLivePollingIfPossible(origin: String, sessionToken: String) {
@@ -1282,33 +1642,67 @@ final class AppModel: ObservableObject {
         livePollingOrigin = origin
         livePollingSessionToken = sessionToken
         livePollingTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            try? await Task.sleep(nanoseconds: 250_000_000)
             while !Task.isCancelled {
                 guard let self, self.currentIdentity != nil, !self.localVaultLocked else {
                     break
                 }
-                await self.performLiveSync()
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                let shouldPoll = self.activeCall != nil || (!self.liveEventsConnected && self.callsEnabled)
+                if shouldPoll {
+                    await self.performLiveSync()
+                }
+                let interval: UInt64
+                if self.activeCall != nil {
+                    interval = self.privacyModeEnabled ? 1_500_000_000 : 900_000_000
+                } else if !self.liveEventsConnected && self.callsEnabled {
+                    interval = self.privacyModeEnabled ? 4_000_000_000 : 2_500_000_000
+                } else {
+                    interval = 8_000_000_000
+                }
+                try? await Task.sleep(nanoseconds: interval)
             }
         }
     }
 
     private func noteLiveEventsConnected() {
+        liveEventsConnected = true
         liveSyncStatus = "Live sync connected."
+        scheduleLiveSyncFromEvent()
+    }
+
+    private func noteLiveEventsStreamClosed() {
+        liveEventsConnected = false
+        liveSyncStatus = "Live sync reconnecting..."
+        scheduleLiveSyncFromEvent()
     }
 
     private func noteLiveEventsDisconnected(_ error: Error) {
+        liveEventsConnected = false
         liveSyncStatus = "Live sync reconnecting..."
+        scheduleLiveSyncFromEvent()
         if errorMessage == nil {
             errorMessage = nil
         }
     }
 
     private func scheduleLiveSyncFromEvent() {
+        if liveSyncInFlight {
+            liveSyncNeedsFollowUp = true
+            return
+        }
         liveSyncDebounceTask?.cancel()
         liveSyncDebounceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 360_000_000)
-            await self?.performLiveSync()
+            guard let self else { return }
+            let delay: UInt64
+            if self.callsEnabled || self.activeCall != nil {
+                delay = 25_000_000
+            } else if self.privacyModeEnabled {
+                delay = Self.privacyModeLiveSyncDebounceNs
+            } else {
+                delay = Self.normalModeLiveSyncDebounceNs
+            }
+            try? await Task.sleep(nanoseconds: delay)
+            await self.performLiveSync()
         }
     }
 
@@ -1323,6 +1717,44 @@ final class AppModel: ObservableObject {
             liveSyncStatus = "Live sync updated."
         } catch {
             liveSyncStatus = "Live sync failed; reconnecting..."
+        }
+        if liveSyncNeedsFollowUp {
+            liveSyncNeedsFollowUp = false
+            scheduleLiveSyncFromEvent()
+        }
+    }
+
+    private func scheduleBackgroundSecurityRefresh() {
+        if backgroundSecurityRefreshTask != nil {
+            return
+        }
+        if let lastBackgroundSecurityRefreshAt,
+           Date().timeIntervalSince(lastBackgroundSecurityRefreshAt) < Self.backgroundSecurityRefreshInterval {
+            return
+        }
+        backgroundSecurityRefreshTask = Task { @MainActor [weak self] in
+            guard let self, self.currentIdentity != nil, !self.localVaultLocked else {
+                return
+            }
+            defer { self.backgroundSecurityRefreshTask = nil }
+            do {
+                let client = self.currentRelayClient
+                let transparencySnapshot = try await client.transparency()
+                let deviceSnapshot = try await client.securityDevices()
+                let transparency = try await self.verifyTransparency(
+                    entryCount: transparencySnapshot.entryCount ?? transparencySnapshot.transparencyEntries?.count ?? 0,
+                    entries: transparencySnapshot.transparencyEntries ?? [],
+                    expectedHead: transparencySnapshot.transparencyHead,
+                    expectedSignature: transparencySnapshot.transparencySignature,
+                    signer: transparencySnapshot.transparencySigner
+                )
+                self.transparency = transparency
+                self.publishIfChanged(\.linkedDevices, deviceSnapshot.devices.sorted { $0.updatedAt > $1.updatedAt })
+                self.publishIfChanged(\.linkedDeviceEvents, deviceSnapshot.deviceEvents.sorted { $0.createdAt > $1.createdAt })
+                self.lastBackgroundSecurityRefreshAt = Date()
+            } catch {
+                // Silent live-sync security refresh keeps message delivery fast; manual sync still reports errors.
+            }
         }
     }
 
@@ -1706,11 +2138,9 @@ final class AppModel: ObservableObject {
                 reason: "Confirm local device authentication before restoring chat history onto this Mac."
             )
             refreshUnlockedDeviceSessionMetadata()
-            let restoredIdentity = identity.updatingStandards(
-                mlsKeyPackage: backup.identity.standardsMlsKeyPackage,
-                mlsState: backup.identity.standardsMlsState,
-                signalBundle: backup.identity.standardsSignalBundle,
-                signalState: backup.identity.standardsSignalState
+            let restoredIdentity = ChatBackupPortability.restoredIdentity(
+                current: identity,
+                backup: backup.identity
             )
             if restoredIdentity != identity {
                 _ = try identityStore.saveIdentity(restoredIdentity, makeActive: true)
@@ -1737,7 +2167,7 @@ final class AppModel: ObservableObject {
         var merged = restored
         var messageCache = existing.messageCache
         restored.messageCache.forEach { messageId, restoredState in
-            if canSkipLocalDecrypt(messageCache[messageId]) {
+            if restoredCacheQuality(restoredState) < restoredCacheQuality(messageCache[messageId]) {
                 return
             }
             messageCache[messageId] = restoredState
@@ -1748,6 +2178,15 @@ final class AppModel: ObservableObject {
         merged.mutedAt = restored.mutedAt ?? existing.mutedAt
         merged.purgedAt = restored.purgedAt ?? existing.purgedAt
         return merged
+    }
+
+    private func restoredCacheQuality(_ cached: CachedMessageState?) -> Int {
+        guard let cached else { return -1 }
+        if cached.hidden { return 3 }
+        if cached.status == "ok", !cached.body.isEmpty || !cached.attachments.isEmpty { return 3 }
+        if cached.status == "missing-local-state", !cached.body.isEmpty { return 2 }
+        if cached.status != "ciphertext-stored", !cached.body.isEmpty { return 1 }
+        return 0
     }
 
     private func importTransferArchive(_ archive: RecoveryTransferArchive, sourceFileName: String) async throws {
@@ -1895,14 +2334,27 @@ final class AppModel: ObservableObject {
         }
 
         if selected.count == 1, let remoteUserId = selected.first {
-            if let archivedDirectThreadId = threadRecords.first(where: { _, record in
+            if let reusableDirectThreadEntry = threadRecords.first(where: { _, record in
                 record.protocolField == "signal-pqxdh-double-ratchet-v1" &&
                     record.standardsSignalPeerUserId == remoteUserId &&
-                    isArchived(record)
-            })?.key {
-                await restoreConversation(archivedDirectThreadId)
+                    (isArchived(record) || isLocallyDeleted(record))
+            }) {
+                let reusableDirectThreadId = reusableDirectThreadEntry.key
+                var reusableRecord = reusableDirectThreadEntry.value
+                reusableRecord.hiddenAt = nil
+                threadRecords[reusableDirectThreadId] = reusableRecord
+                selectedThreadID = reusableDirectThreadId
                 composePresented = false
-                statusMessage = "Restored the archived direct chat instead of creating a duplicate."
+                do {
+                    try persistThreadStore()
+                    try await sync()
+                    selectedThreadID = reusableDirectThreadId
+                    statusMessage = reusableRecord.purgedAt == nil
+                        ? "Restored the archived direct chat instead of creating a duplicate."
+                        : "Reopened the direct chat with local history still hidden and the secure session preserved."
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
                 return
             }
         }
@@ -2250,14 +2702,26 @@ final class AppModel: ObservableObject {
             return
         }
 
-        beginBlockingBusy("Encrypting and sending ciphertext...")
-        defer { endBlockingBusy() }
+        if !pendingAttachments.isEmpty && !["signal-pqxdh-double-ratchet-v1", "mls-rfc9420-v1"].contains(protocolName) {
+            errorMessage = "Encrypted attachments currently require the standards-based Signal or MLS production path."
+            return
+        }
+
+        let attachmentsToSend = pendingAttachments
+        draftText = ""
+        pendingAttachments = []
+        statusMessage = attachmentsToSend.isEmpty
+            ? "Sending encrypted message from this Mac..."
+            : "Sending encrypted message. Attachment transfer will continue in the background."
+        errorMessage = nil
 
         do {
             await applyPrivacyDelayIfEnabled(.delivery)
             var attachments: [SecureAttachmentReference] = []
-            attachments.reserveCapacity(pendingAttachments.count)
-            for draft in pendingAttachments {
+            var backgroundUploads: [PendingAttachmentChunkUpload] = []
+            var route = try routingState(for: thread)
+            attachments.reserveCapacity(attachmentsToSend.count)
+            for draft in attachmentsToSend {
                 if draft.byteLength > 0 && draft.byteLength <= NotrusCrypto.legacyInlineAttachmentMaxBytes {
                     let data = try Data(contentsOf: draft.url)
                     let sealed = try NotrusCrypto.sealAttachment(
@@ -2267,10 +2731,9 @@ final class AppModel: ObservableObject {
                         senderId: currentIdentity.id,
                         threadId: thread.id
                     )
-                    let route = try routingState(for: thread)
-                    _ = try await currentRelayClient.uploadAttachment(
-                        mailboxHandle: route.mailboxHandle,
-                        deliveryCapability: route.deliveryCapability,
+                    route = try await uploadAttachmentManifestWithRefresh(
+                        thread: thread,
+                        route: route,
                         attachment: sealed.request.relayTransportForm()
                     )
                     attachments.append(sealed.reference)
@@ -2280,7 +2743,6 @@ final class AppModel: ObservableObject {
                 let tempDirectory = FileManager.default.temporaryDirectory
                     .appendingPathComponent("notrus-attachment-chunks")
                     .appendingPathComponent(UUID().uuidString.lowercased())
-                defer { try? FileManager.default.removeItem(at: tempDirectory) }
                 do {
                     let sealed = try NotrusCrypto.sealAttachmentToChunkFiles(
                         url: draft.url,
@@ -2291,24 +2753,24 @@ final class AppModel: ObservableObject {
                         senderId: currentIdentity.id,
                         threadId: thread.id
                     )
-                    let route = try routingState(for: thread)
-                    _ = try await currentRelayClient.uploadAttachment(
-                        mailboxHandle: route.mailboxHandle,
-                        deliveryCapability: route.deliveryCapability,
+                    route = try await uploadAttachmentManifestWithRefresh(
+                        thread: thread,
+                        route: route,
                         attachment: sealed.request.relayTransportForm()
                     )
-                    let decoder = JSONDecoder()
-                    for chunkFile in sealed.chunkFiles.sorted(by: { $0.descriptor.index < $1.descriptor.index }) {
-                        let chunk = try decoder.decode(AttachmentChunkRecord.self, from: Data(contentsOf: chunkFile.url))
-                        _ = try await currentRelayClient.uploadAttachmentChunk(
-                            mailboxHandle: route.mailboxHandle,
-                            deliveryCapability: route.deliveryCapability,
-                            attachmentId: sealed.reference.id,
-                            chunk: chunk
-                        )
-                    }
                     attachments.append(sealed.reference)
+                    backgroundUploads.append(
+                        PendingAttachmentChunkUpload(
+                            attachmentId: sealed.reference.id,
+                            chunkFiles: sealed.chunkFiles.sorted(by: { $0.descriptor.index < $1.descriptor.index }),
+                            initialMailboxHandle: route.mailboxHandle,
+                            initialDeliveryCapability: route.deliveryCapability,
+                            tempDirectory: tempDirectory,
+                            threadId: thread.id
+                        )
+                    )
                 } catch {
+                    try? FileManager.default.removeItem(at: tempDirectory)
                     if error.localizedDescription.localizedCaseInsensitiveContains("Encrypted attachments must include") {
                         throw RelayClientError.requestFailed("This relay is still running the old attachment API. Restart/update the relay before sending attachments above \(NotrusCrypto.legacyInlineAttachmentMaxBytes / (1024 * 1024)) MB.")
                     }
@@ -2323,26 +2785,30 @@ final class AppModel: ObservableObject {
                 padding: nil,
                 text: text
             )
-            if !attachments.isEmpty && !["signal-pqxdh-double-ratchet-v1", "mls-rfc9420-v1"].contains(protocolName) {
-                throw RelayClientError.requestFailed("Encrypted attachments currently require the standards-based Signal or MLS production path.")
-            }
+            let sendIdentity = self.currentIdentity ?? currentIdentity
             switch thread.rawThread.protocolField ?? "static-room-v1" {
             case "signal-pqxdh-double-ratchet-v1":
-                try await sendStandardsSignalMessage(thread: thread, identity: currentIdentity, payload: payload)
+                try await sendStandardsSignalMessage(thread: thread, identity: sendIdentity, payload: payload, deliveryRoute: route)
             case "mls-rfc9420-v1":
-                try await sendStandardsMlsMessage(thread: thread, identity: currentIdentity, payload: payload)
+                try await sendStandardsMlsMessage(thread: thread, identity: sendIdentity, payload: payload, deliveryRoute: route)
             case "pairwise-v2":
-                try await sendPairwiseMessage(thread: thread, identity: currentIdentity, payload: payload)
+                try await sendPairwiseMessage(thread: thread, identity: sendIdentity, payload: payload)
             case "group-tree-v3":
-                try await sendGroupTreeMessage(thread: thread, identity: currentIdentity, payload: payload)
+                try await sendGroupTreeMessage(thread: thread, identity: sendIdentity, payload: payload)
             default:
-                try await sendStaticMessage(thread: thread, identity: currentIdentity, text: text)
+                try await sendStaticMessage(thread: thread, identity: sendIdentity, text: text)
             }
-            draftText = ""
-            pendingAttachments = []
+            statusMessage = backgroundUploads.isEmpty
+                ? "Encrypted message sent from this Mac."
+                : "Encrypted message sent. Uploading attachment chunks in the background."
+            startAttachmentChunkUploads(backgroundUploads)
             try await sync()
         } catch {
             errorMessage = error.localizedDescription
+            if draftText.isEmpty && pendingAttachments.isEmpty {
+                draftText = text
+                pendingAttachments = attachmentsToSend
+            }
         }
     }
 
@@ -2623,11 +3089,11 @@ final class AppModel: ObservableObject {
         let purgeAt = NotrusCrypto.isoNow()
         let existingThread = (threads + archivedThreads).first(where: { $0.id == threadId })
         let currentMessageCount = existingThread?.rawThread.messages.count ?? 0
-        record.hiddenAt = nil
-        record.purgedAt = purgeAt
-        record.messageCache.removeAll()
-        record.processedMessageCount = max(record.processedMessageCount, currentMessageCount)
-        record.lastProcessedMessageId = existingThread?.rawThread.messages.last?.id ?? record.lastProcessedMessageId
+        record.markLocalHistoryDeleted(
+            purgedAt: purgeAt,
+            currentMessageCount: currentMessageCount,
+            lastMessageId: existingThread?.rawThread.messages.last?.id
+        )
         threadRecords[threadId] = record
         lastSentReadReceiptByThread.removeValue(forKey: threadId)
         threads.removeAll { $0.id == threadId }
@@ -2640,7 +3106,7 @@ final class AppModel: ObservableObject {
 
         do {
             try persistThreadStore()
-            statusMessage = "Deleted local message history. Sync will keep this conversation out of the list; start a new chat to create a fresh secure session."
+            statusMessage = "Deleted local message history. The secure session was kept, and new messages will reopen this chat."
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -2651,7 +3117,7 @@ final class AppModel: ObservableObject {
             return
         }
         guard !isLocallyDeleted(record) else {
-            errorMessage = "This conversation was locally deleted. Start a new chat instead of archiving the deleted thread."
+            errorMessage = "This conversation's older local history is deleted. Open the contact again before changing archive state."
             return
         }
         record.hiddenAt = record.hiddenAt ?? NotrusCrypto.isoNow()
@@ -2680,7 +3146,7 @@ final class AppModel: ObservableObject {
             return
         }
         guard !isLocallyDeleted(record) else {
-            errorMessage = "This conversation was locally deleted. Start a new chat to create a fresh secure session."
+            errorMessage = "This conversation's older local history is deleted. Open the contact again to keep using the preserved secure session."
             return
         }
         record.hiddenAt = nil
@@ -2954,17 +3420,29 @@ final class AppModel: ObservableObject {
             return
         }
 
-        isBusy = true
         errorMessage = nil
-        defer { isBusy = false }
+        statusMessage = "Decrypting and saving attachment on this Mac..."
 
         do {
-            let route = try routingState(for: thread)
-            let encrypted = try await currentRelayClient.fetchAttachment(
-                mailboxHandle: route.mailboxHandle,
-                deliveryCapability: route.deliveryCapability,
-                attachmentId: reference.id,
-            )
+            var route = try routingState(for: thread)
+            let encrypted: RelayAttachment
+            do {
+                encrypted = try await currentRelayClient.fetchAttachment(
+                    mailboxHandle: route.mailboxHandle,
+                    deliveryCapability: route.deliveryCapability,
+                    attachmentId: reference.id
+                )
+            } catch {
+                guard shouldRefreshMailboxCapability(error) else {
+                    throw error
+                }
+                route = try await refreshAttachmentRoute(threadID: thread.id, fallback: route)
+                encrypted = try await currentRelayClient.fetchAttachment(
+                    mailboxHandle: route.mailboxHandle,
+                    deliveryCapability: route.deliveryCapability,
+                    attachmentId: reference.id
+                )
+            }
             if encrypted.transport == NotrusCrypto.attachmentChunkedTransport {
                 try NotrusCrypto.verifyChunkedManifest(encrypted, reference: reference)
                 let destinationURL = try AttachmentGateway.destinationURL(for: reference)
@@ -2973,12 +3451,26 @@ final class AppModel: ObservableObject {
                 let handle = try FileHandle(forWritingTo: destinationURL)
                 defer { try? handle.close() }
                 for descriptor in encrypted.chunks.sorted(by: { $0.index < $1.index }) {
-                    let chunk = try await currentRelayClient.fetchAttachmentChunk(
-                        mailboxHandle: route.mailboxHandle,
-                        deliveryCapability: route.deliveryCapability,
-                        attachmentId: reference.id,
-                        index: descriptor.index
-                    )
+                    let chunk: AttachmentChunkRecord
+                    do {
+                        chunk = try await currentRelayClient.fetchAttachmentChunk(
+                            mailboxHandle: route.mailboxHandle,
+                            deliveryCapability: route.deliveryCapability,
+                            attachmentId: reference.id,
+                            index: descriptor.index
+                        )
+                    } catch {
+                        guard shouldRefreshMailboxCapability(error) else {
+                            throw error
+                        }
+                        route = try await refreshAttachmentRoute(threadID: thread.id, fallback: route)
+                        chunk = try await currentRelayClient.fetchAttachmentChunk(
+                            mailboxHandle: route.mailboxHandle,
+                            deliveryCapability: route.deliveryCapability,
+                            attachmentId: reference.id,
+                            index: descriptor.index
+                        )
+                    }
                     try handle.write(contentsOf: NotrusCrypto.openAttachmentChunk(chunk, manifest: encrypted, reference: reference))
                 }
                 try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destinationURL.path)
@@ -2990,6 +3482,105 @@ final class AppModel: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func uploadAttachmentManifestWithRefresh(
+        thread: ConversationThread,
+        route: (mailboxHandle: String, deliveryCapability: String),
+        attachment: AttachmentUploadRequest
+    ) async throws -> (mailboxHandle: String, deliveryCapability: String) {
+        do {
+            _ = try await currentRelayClient.uploadAttachment(
+                mailboxHandle: route.mailboxHandle,
+                deliveryCapability: route.deliveryCapability,
+                attachment: attachment
+            )
+            return route
+        } catch {
+            guard shouldRefreshMailboxCapability(error) else {
+                throw error
+            }
+            let refreshedRoute = try await refreshAttachmentRoute(threadID: thread.id, fallback: route)
+            _ = try await currentRelayClient.uploadAttachment(
+                mailboxHandle: refreshedRoute.mailboxHandle,
+                deliveryCapability: refreshedRoute.deliveryCapability,
+                attachment: attachment
+            )
+            return refreshedRoute
+        }
+    }
+
+    private func startAttachmentChunkUploads(_ uploads: [PendingAttachmentChunkUpload]) {
+        guard !uploads.isEmpty else {
+            return
+        }
+        Task {
+            for upload in uploads {
+                do {
+                    try await uploadAttachmentChunksWithRefresh(upload)
+                } catch {
+                    errorMessage = error.localizedDescription
+                    statusMessage = "Attachment upload failed. Sync and retry if the recipient cannot download it."
+                }
+            }
+        }
+    }
+
+    private func uploadAttachmentChunksWithRefresh(_ upload: PendingAttachmentChunkUpload) async throws {
+        var route = (
+            mailboxHandle: upload.initialMailboxHandle,
+            deliveryCapability: upload.initialDeliveryCapability
+        )
+        defer { try? FileManager.default.removeItem(at: upload.tempDirectory) }
+        for chunkFile in upload.chunkFiles.sorted(by: { $0.descriptor.index < $1.descriptor.index }) {
+            let chunkURL = chunkFile.url
+            let chunk = try await Task.detached(priority: .utility) {
+                try JSONDecoder().decode(AttachmentChunkRecord.self, from: Data(contentsOf: chunkURL))
+            }.value
+            do {
+                _ = try await currentRelayClient.uploadAttachmentChunk(
+                    mailboxHandle: route.mailboxHandle,
+                    deliveryCapability: route.deliveryCapability,
+                    attachmentId: upload.attachmentId,
+                    chunk: chunk
+                )
+            } catch {
+                guard shouldRefreshMailboxCapability(error) else {
+                    throw error
+                }
+                route = try await refreshAttachmentRoute(threadID: upload.threadId, fallback: route)
+                _ = try await currentRelayClient.uploadAttachmentChunk(
+                    mailboxHandle: route.mailboxHandle,
+                    deliveryCapability: route.deliveryCapability,
+                    attachmentId: upload.attachmentId,
+                    chunk: chunk
+                )
+            }
+        }
+
+        statusMessage = "Attachment upload finished."
+        errorMessage = nil
+    }
+
+    private func refreshAttachmentRoute(
+        threadID: String,
+        fallback: (mailboxHandle: String, deliveryCapability: String)
+    ) async throws -> (mailboxHandle: String, deliveryCapability: String) {
+        try await sync(automatic: true)
+        if let refreshedThread = (threads + archivedThreads).first(where: { $0.id == threadID }) {
+            return try routingState(for: refreshedThread)
+        }
+        return fallback
+    }
+
+    private func shouldRefreshMailboxCapability(_ error: Error) -> Bool {
+        let message = error.localizedDescription.lowercased()
+        return message.contains("capability") ||
+            message.contains("expired") ||
+            message.contains("mailbox") ||
+            message.contains("session expired") ||
+            message.contains("http 401") ||
+            message.contains("http 403")
     }
 
     private func encodeStandardsPayload(_ payload: MessagePayload) throws -> String {
@@ -3068,6 +3659,963 @@ final class AppModel: ObservableObject {
         return (mailboxHandle, deliveryCapability)
     }
 
+    private func callRemoteParticipant(in thread: ConversationThread, currentUserId: String) -> RelayUser? {
+        let remoteParticipants = thread.participants.filter { $0.id != currentUserId }
+        return remoteParticipants.count == 1 ? remoteParticipants[0] : nil
+    }
+
+    private func callPreflightRejection(
+        thread: ConversationThread,
+        currentUserId: String,
+        remote: RelayUser
+    ) -> String? {
+        let callsHealth = relayHealthStatus?.calls
+        let trust = contactSecurityState.contacts[remote.id]
+        if !callsEnabled {
+            return "Enable voice calls in Account Center before starting a call."
+        }
+        if callsHealth?.signalingEnabled != true {
+            return "The selected relay does not advertise call signaling."
+        }
+        if callsHealth?.voiceEnabled != true {
+            return "The selected relay does not advertise voice calls."
+        }
+        if thread.rawThread.participantIds.count != 2 {
+            return "Voice calls are currently limited to one-to-one conversations."
+        }
+        if thread.rawThread.mailboxHandle?.isEmpty != false || thread.rawThread.deliveryCapability?.isEmpty != false {
+            return "This conversation is missing its call signaling route. Sync and try again."
+        }
+        if trust?.blockedAt != nil {
+            return "\(remote.displayName) is blocked on this Mac. Unblock them before calling."
+        }
+        if trust?.status == .changed {
+            return "\(remote.displayName)'s security number changed. Verify the contact before calling."
+        }
+        if callsContactsOnly && trust == nil {
+            return "Calls are limited to contacts known on this Mac."
+        }
+        if callsVerifiedOnly && trust?.status != .verified {
+            return "\(remote.displayName) must be verified before calls are allowed."
+        }
+        if currentUserId == remote.id {
+            return "You cannot start a call with your own profile."
+        }
+        return nil
+    }
+
+    private func ensureMicrophonePermissionForCall(
+        thread: ConversationThread,
+        identity: LocalIdentity,
+        remote: RelayUser? = nil,
+        direction: CallDirection = .incoming
+    ) async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            microphonePermissionStatus = "granted"
+            return true
+        case .notDetermined:
+            microphonePermissionStatus = "requesting"
+            if activeCall == nil, let remote {
+                let now = ISO8601DateFormatter().string(from: Date())
+                activeCall = ActiveCallState(
+                    callId: UUID().uuidString.lowercased(),
+                    threadId: thread.id,
+                    remoteUserId: remote.id,
+                    remoteName: remote.displayName.isEmpty ? remote.username : remote.displayName,
+                    direction: direction,
+                    phase: .requestingPermission,
+                    startedAt: now,
+                    updatedAt: now,
+                    mediaStatus: Self.callSignalingOnlyMediaStatus,
+                    routingStatus: "Microphone permission is required before starting a voice call."
+                )
+            }
+            let granted = await withCheckedContinuation { continuation in
+                AVCaptureDevice.requestAccess(for: .audio) { granted in
+                    continuation.resume(returning: granted)
+                }
+            }
+            refreshMicrophonePermissionStatus()
+            if !granted {
+                markMicrophonePermissionDenied(thread: thread, remote: remote, direction: direction)
+            }
+            return granted
+        case .denied, .restricted:
+            microphonePermissionStatus = "denied"
+            markMicrophonePermissionDenied(thread: thread, remote: remote, direction: direction)
+            return false
+        @unknown default:
+            microphonePermissionStatus = "unknown"
+            markMicrophonePermissionDenied(thread: thread, remote: remote, direction: direction)
+            return false
+        }
+    }
+
+    private func markMicrophonePermissionDenied(
+        thread: ConversationThread,
+        remote: RelayUser?,
+        direction: CallDirection
+    ) {
+        let now = ISO8601DateFormatter().string(from: Date())
+        callTimeoutTask?.cancel()
+        stopCallCue()
+        callMediaEngine.stopLocalAudio()
+        if let call = activeCall {
+            activeCall = call.copy(
+                phase: .permissionDenied,
+                updatedAt: now,
+                routingStatus: "Microphone permission required."
+            )
+        } else if let remote {
+            activeCall = ActiveCallState(
+                callId: UUID().uuidString.lowercased(),
+                threadId: thread.id,
+                remoteUserId: remote.id,
+                remoteName: remote.displayName.isEmpty ? remote.username : remote.displayName,
+                direction: direction,
+                phase: .permissionDenied,
+                startedAt: now,
+                updatedAt: now,
+                mediaStatus: Self.callSignalingOnlyMediaStatus,
+                routingStatus: "Microphone permission required."
+            )
+        }
+        errorMessage = "Microphone access is disabled. Enable it in System Settings > Privacy & Security > Microphone to place or answer voice calls."
+    }
+
+    private func scheduleCallTimeout(callId: String) {
+        callTimeoutTask?.cancel()
+        callTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, let call = self.activeCall, call.callId == callId else {
+                    return
+                }
+                switch call.phase {
+                case .incoming, .calling, .ringing, .requestingPermission:
+                    self.rememberLocallyClosedCall(call.callId)
+                    let timedOutCall = call.copy(
+                        phase: .timedOut,
+                        updatedAt: ISO8601DateFormatter().string(from: Date()),
+                        routingStatus: "Call timed out."
+                    )
+                    self.activeCall = timedOutCall
+                    self.stopCallCue()
+                    self.callMediaEngine.stopLocalAudio()
+                    self.statusMessage = "Call timed out."
+                    if call.direction == .incoming && !self.macAppActive {
+                        Task { await self.postMacCallNotification(call: timedOutCall, missed: true) }
+                    }
+                    if let identity = self.currentIdentity,
+                       let thread = (self.threads + self.archivedThreads).first(where: { $0.id == call.threadId }) {
+                        Task {
+                            _ = try? await self.postCallSignal(
+                                thread: thread,
+                                identity: identity,
+                                callId: call.callId,
+                                kind: call.direction == .incoming ? "call-missed" : "call-timeout",
+                                action: call.direction == .incoming ? "voice-missed" : "voice-timeout"
+                            )
+                        }
+                    }
+                case .permissionDenied, .signalingReady, .ended, .failed, .timedOut:
+                    break
+                }
+            }
+        }
+    }
+
+    private func staleIncomingCallReason(call: ActiveCallState, thread: ConversationThread, identityId: String) -> String? {
+        guard call.direction == .incoming else {
+            return nil
+        }
+        let latestSignal = (thread.rawThread.callSignals ?? [])
+            .filter { $0.callId == call.callId }
+            .max { lhs, rhs in callSignalIsAfter(rhs, lhs) }
+        if let latestSignal,
+           latestSignal.senderId != identityId,
+           terminalCallSignalKinds.contains(latestSignal.kind) {
+            return "closed"
+        }
+        if let startedAt = parseCallDate(call.startedAt),
+           Date().timeIntervalSince(startedAt) > 45 {
+            return "expired"
+        }
+        return nil
+    }
+
+    private func playCallCueIfEnabled(incoming: Bool) {
+        guard callRingtoneEnabled else { return }
+        stopCallCue()
+        callCueTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await MainActor.run {
+                    guard self?.callRingtoneEnabled == true else {
+                        return
+                    }
+                    let names = incoming ? ["Hero", "Glass", "Ping"] : ["Funk", "Hero", "Glass"]
+                    if let sound = names.compactMap({ NSSound(named: NSSound.Name($0)) }).first {
+                        sound.volume = incoming ? 0.72 : 0.52
+                        sound.play()
+                    } else {
+                        NSSound.beep()
+                    }
+                }
+                try? await Task.sleep(nanoseconds: incoming ? 1_900_000_000 : 3_800_000_000)
+            }
+        }
+    }
+
+    private func stopCallCue() {
+        callCueTask?.cancel()
+        callCueTask = nil
+    }
+
+    private func endOrRejectActiveCall(kind: String, action: String, finalPhase: CallPhase) async {
+        guard let call = activeCall else { return }
+        rememberLocallyClosedCall(call.callId)
+        callTimeoutTask?.cancel()
+        stopCallCue()
+        callMediaEngine.stopLocalAudio()
+        activeCall = nil
+        statusMessage = "Closing encrypted call signaling..."
+        errorMessage = nil
+        guard let identity = currentIdentity,
+              let thread = (threads + archivedThreads).first(where: { $0.id == call.threadId })
+        else {
+            return
+        }
+        do {
+            _ = try await postCallSignal(
+                thread: thread,
+                identity: identity,
+                callId: call.callId,
+                kind: kind,
+                action: action
+            )
+            statusMessage = "Call signaling closed."
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func postCallSignal(
+        thread: ConversationThread,
+        identity: LocalIdentity,
+        callId: String,
+        kind: String,
+        action: String,
+        mediaDescriptionOverride: NotrusCallMediaDescription? = nil
+    ) async throws -> String {
+        let route = try routingState(for: thread)
+        let iceConfig: RelayIceServerConfig?
+        if kind == "call-offer" || kind == "call-answer" {
+            iceConfig = try await currentRelayClient.callIceServers(forceTurn: privacyModeEnabled && callsForceTurnInPrivacyMode)
+        } else {
+            iceConfig = nil
+        }
+        let signal = try signedCallSignal(
+            threadId: thread.id,
+            senderId: identity.id,
+            signingRepresentation: identity.signingRepresentation,
+            callId: callId,
+            kind: kind,
+            encryptedPayload: try await callSignalPayload(
+                action: action,
+                kind: kind,
+                callId: callId,
+                thread: thread,
+                localUserId: identity.id,
+                iceConfig: iceConfig,
+                mediaDescriptionOverride: mediaDescriptionOverride
+            )
+        )
+        do {
+            let response = try await currentRelayClient.postCallSignal(
+                mailboxHandle: route.mailboxHandle,
+                deliveryCapability: route.deliveryCapability,
+                signal: signal
+            )
+            guard response.ok else {
+                throw RelayClientError.requestFailed("The relay rejected the call signal.")
+            }
+            if kind.isRingRtcTransportKind {
+                callMediaEngine.markCurrentSignalSent()
+            }
+            if mediaDescriptionOverride == nil && (kind == "call-offer" || kind == "call-answer") {
+                try await postPendingRingRtcSignals(thread: thread, identity: identity, callId: callId)
+            }
+            return callRoutingStatus(iceConfig)
+        } catch {
+            if kind.isRingRtcTransportKind {
+                callMediaEngine.markCurrentSignalFailed()
+            }
+            throw error
+        }
+    }
+
+    private func postPendingRingRtcSignals(
+        thread: ConversationThread,
+        identity: LocalIdentity,
+        callId: String
+    ) async throws {
+        let pendingSignals = await callMediaEngine.drainPendingIceCandidates()
+        try await postRingRtcDescriptions(
+            pendingSignals,
+            thread: thread,
+            identity: identity,
+            callId: callId
+        )
+    }
+
+    private func postRingRtcDescriptions(
+        _ descriptions: [NotrusCallMediaDescription],
+        thread: ConversationThread,
+        identity: LocalIdentity,
+        callId: String
+    ) async throws {
+        for description in descriptions {
+            let signalKind: String
+            switch description.type {
+            case "opaque":
+                signalKind = "call-opaque"
+            case "candidate", "ice-candidate":
+                signalKind = "call-ice-candidate"
+            case "hangup", "busy":
+                continue
+            default:
+                continue
+            }
+            _ = try await postCallSignal(
+                thread: thread,
+                identity: identity,
+                callId: callId,
+                kind: signalKind,
+                action: signalKind == "call-opaque" ? "voice-opaque" : "voice-ice-candidate",
+                mediaDescriptionOverride: description
+            )
+        }
+    }
+
+    private func signedCallSignal(
+        threadId: String,
+        senderId: String,
+        signingRepresentation: String,
+        callId: String,
+        kind: String,
+        encryptedPayload: String
+    ) throws -> RelayCallSignal {
+        let unsigned = RelayCallSignal(
+            callId: callId,
+            createdAt: ISO8601DateFormatter().string(from: Date()),
+            encryptedPayload: encryptedPayload,
+            eventId: UUID().uuidString.lowercased(),
+            kind: kind,
+            senderId: senderId,
+            signature: "",
+            threadId: threadId
+        )
+        let signingKey = try NotrusCrypto.loadSigningPrivateKey(signingRepresentation)
+        let signature = try NotrusCrypto.signText(signingKey, text: callSignalSignaturePayload(unsigned))
+        return RelayCallSignal(
+            callId: unsigned.callId,
+            createdAt: unsigned.createdAt,
+            encryptedPayload: unsigned.encryptedPayload,
+            eventId: unsigned.eventId,
+            kind: unsigned.kind,
+            senderId: unsigned.senderId,
+            signature: signature,
+            threadId: unsigned.threadId
+        )
+    }
+
+    private func callSignalSignaturePayload(_ signal: RelayCallSignal) -> String {
+        "{\"callId\":\(jsonQuoted(signal.callId)),\"createdAt\":\(jsonQuoted(signal.createdAt)),\"encryptedPayload\":\(jsonQuoted(signal.encryptedPayload)),\"eventId\":\(jsonQuoted(signal.eventId)),\"kind\":\(jsonQuoted(signal.kind)),\"senderId\":\(jsonQuoted(signal.senderId)),\"threadId\":\(jsonQuoted(signal.threadId))}"
+    }
+
+    private func jsonQuoted(_ value: String) -> String {
+        let data = try? JSONEncoder().encode(value)
+        return data.flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
+    }
+
+    private static func stringValue(_ value: Any?) -> String? {
+        if let string = value as? String, !string.isEmpty {
+            return string
+        }
+        if let number = value as? NSNumber {
+            return number.stringValue
+        }
+        return nil
+    }
+
+    private func callSignalPayload(
+        action: String,
+        kind: String,
+        callId: String,
+        thread: ConversationThread,
+        localUserId: String,
+        iceConfig: RelayIceServerConfig?,
+        mediaDescriptionOverride: NotrusCallMediaDescription? = nil
+    ) async throws -> String {
+        let routingMode = iceConfig?.routingMode ?? "standard"
+        let forceTurnOnly = routingMode.lowercased() == "turn-only"
+        let serverTypes = Array(Set((iceConfig?.iceServers ?? []).flatMap(\.urls).map { url in
+            let lowered = url.lowercased()
+            if lowered.hasPrefix("turn:") || lowered.hasPrefix("turns:") {
+                return "turn"
+            }
+            if lowered.hasPrefix("stun:") || lowered.hasPrefix("stuns:") {
+                return "stun"
+            }
+            return "custom"
+        })).sorted()
+        let mediaDescription: [String: Any]
+        let mediaEngine: String
+        if let mediaDescriptionOverride {
+            mediaDescription = mediaDescriptionOverride.jsonObject(forceTurnOnly: forceTurnOnly)
+            mediaEngine = mediaDescriptionOverride.isRingRtc ? "signal-ringrtc-call-manager" : callMediaEngine.mediaEngineName
+        } else {
+            mediaEngine = callMediaEngine.mediaEngineName
+            switch kind {
+        case "call-offer":
+            guard let remote = callRemoteParticipant(in: thread, currentUserId: localUserId) else {
+                throw RelayClientError.requestFailed("Voice calls are currently limited to one-to-one conversations.")
+            }
+            mediaDescription = try await callMediaEngine
+                .createOffer(
+                    callId: callId,
+                    iceConfig: iceConfig,
+                    localUserId: localUserId,
+                    remoteUserId: remote.id
+                )
+                .jsonObject(forceTurnOnly: forceTurnOnly)
+        case "call-answer":
+            guard let remote = callRemoteParticipant(in: thread, currentUserId: localUserId) else {
+                throw RelayClientError.requestFailed("Voice calls are currently limited to one-to-one conversations.")
+            }
+            guard let remoteOfferSignal = (thread.rawThread.callSignals ?? [])
+                .filter({ $0.callId == callId && $0.kind == "call-offer" })
+                .max(by: { lhs, rhs in callSignalIsAfter(rhs, lhs) }),
+                  let remoteOffer = decodeCallMediaDescription(remoteOfferSignal)
+            else {
+                throw RelayClientError.requestFailed("The incoming call offer is missing its WebRTC media description.")
+            }
+            if !remoteOffer.isRingRtc {
+                _ = try remoteOffer.requiringDtlsFingerprint(role: "incoming offer")
+            }
+            mediaDescription = try await callMediaEngine
+                .createAnswer(
+                    callId: callId,
+                    iceConfig: iceConfig,
+                    remoteOffer: remoteOffer,
+                    localUserId: localUserId,
+                    remoteUserId: remote.id
+                )
+                .jsonObject(forceTurnOnly: forceTurnOnly)
+        default:
+            mediaDescription = staticCallMediaDescriptionJson(
+                kind: kind,
+                routingMode: routingMode,
+                forceTurnOnly: forceTurnOnly
+            )
+            }
+        }
+        let payload: [String: Any] = [
+            "action": action,
+            "kind": kind,
+            "media": "voice",
+            "mediaEngine": mediaEngine,
+            "mediaDescription": mediaDescription,
+            "routingMode": routingMode,
+            "serverTypes": serverTypes,
+            "version": 1,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [])
+        return data.base64EncodedString()
+    }
+
+    private func decodeCallMediaDescription(_ signal: RelayCallSignal) -> NotrusCallMediaDescription? {
+        guard let payloadData = Data(base64Encoded: signal.encryptedPayload),
+              let payload = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any],
+              let media = payload["mediaDescription"] as? [String: Any]
+        else {
+            return nil
+        }
+        let ringRtcPayload = media["ringRtcPayload"] as? String
+        let ringRtcCallId = Self.stringValue(media["ringRtcCallId"])
+        let ringRtcCandidates = (media["ringRtcIceCandidates"] as? [String] ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let hasRingRtc = ringRtcPayload != nil || ringRtcCallId != nil || !ringRtcCandidates.isEmpty
+        let type = media["type"] as? String ?? "offer"
+        let rawSdp = media["sdp"] as? String ?? ""
+        let sdp = rawSdp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (hasRingRtc ? NotrusCallMediaDescription.ringRtcPlaceholderSdp(type: type) : "")
+            : rawSdp
+        guard !sdp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let candidates = (media["iceCandidates"] as? [[String: Any]] ?? []).compactMap { item -> NotrusCallIceCandidate? in
+            guard let candidateSdp = item["sdp"] as? String,
+                  !candidateSdp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                return nil
+            }
+            return NotrusCallIceCandidate(
+                sdpMid: item["sdpMid"] as? String,
+                sdpMLineIndex: (item["sdpMLineIndex"] as? NSNumber)?.int32Value ?? 0,
+                sdp: candidateSdp
+            )
+        }
+        return NotrusCallMediaDescription(
+            type: type,
+            sdp: sdp,
+            iceCandidates: candidates,
+            iceCandidatePolicy: media["iceCandidatePolicy"] as? String ?? "all-candidates",
+            ringRtcCallId: ringRtcCallId,
+            ringRtcPayload: ringRtcPayload,
+            ringRtcIceCandidates: ringRtcCandidates,
+            ringRtcRemoteDeviceId: (media["ringRtcRemoteDeviceId"] as? NSNumber)?.intValue ?? 1
+        )
+    }
+
+    private func staticCallMediaDescriptionJson(
+        kind: String,
+        routingMode: String,
+        forceTurnOnly: Bool
+    ) -> [String: Any] {
+        [
+            "type": kind == "call-accepted" || kind == "call-answer" ? "answer" : "offer",
+            "sdp": callMediaDescriptionSdp(kind: kind, routingMode: routingMode, forceTurnOnly: forceTurnOnly),
+            "iceCandidates": [[String: String]](),
+            "iceCandidatePolicy": forceTurnOnly ? "relay-only" : "all-candidates",
+            "dtlsSrtp": true,
+            "identityBinding": "notrus-signed-call-signal-v1",
+        ]
+    }
+
+    private func callMediaDescriptionSdp(kind: String, routingMode: String, forceTurnOnly: Bool) -> String {
+        let sdpRole = kind == "call-accepted" || kind == "call-answer" ? "answer" : "offer"
+        let icePolicy = forceTurnOnly ? "turn-only" : routingMode
+        return [
+            "v=0",
+            "o=notrus 0 0 IN IP4 0.0.0.0",
+            "s=Notrus encrypted voice \(sdpRole)",
+            "t=0 0",
+            "a=group:BUNDLE audio",
+            "a=msid-semantic: WMS notrus-voice",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+            "c=IN IP4 0.0.0.0",
+            "a=mid:audio",
+            "a=sendrecv",
+            "a=rtcp-mux",
+            "a=setup:actpass",
+            "a=ice-options:trickle",
+            "a=notrus-routing:\(icePolicy)",
+            "a=notrus-identity-binding:notrus-signed-call-signal-v1",
+            "a=rtpmap:111 opus/48000/2",
+        ].joined(separator: "\r\n") + "\r\n"
+    }
+
+    private func callRoutingStatus(_ iceConfig: RelayIceServerConfig?) -> String {
+        guard let iceConfig else {
+            return "Call state synchronized."
+        }
+        let stun = iceConfig.stunConfigured == true ? "STUN" : "no STUN"
+        let turn = iceConfig.turnConfigured == true ? "TURN" : "no TURN"
+        return "Routing: \(iceConfig.routingMode ?? "standard") (\(stun) / \(turn))."
+    }
+
+    private var terminalCallSignalKinds: Set<String> {
+        ["call-rejected", "call-busy", "call-timeout", "call-missed", "call-ended", "call-error"]
+    }
+
+    private var terminalCallPhases: Set<CallPhase> {
+        [.permissionDenied, .ended, .failed, .timedOut]
+    }
+
+    private func parseCallDate(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: value) {
+            return date
+        }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: value)
+    }
+
+    private func callSignalDate(_ signal: RelayCallSignal) -> Date {
+        parseCallDate(signal.createdAt) ?? .distantPast
+    }
+
+    private func callSignalKindPriority(_ kind: String) -> Int {
+        if kind == "call-error" {
+            return 90
+        }
+        if terminalCallSignalKinds.contains(kind) {
+            return 85
+        }
+        switch kind {
+        case "call-ice-candidate": return 75
+        case "call-answer": return 80
+        case "call-accepted": return 70
+        case "call-ringing": return 60
+        case "call-offer": return 50
+        default: return 0
+        }
+    }
+
+    private func callSignalIsAfter(_ lhs: RelayCallSignal, _ rhs: RelayCallSignal) -> Bool {
+        let lhsDate = callSignalDate(lhs)
+        let rhsDate = callSignalDate(rhs)
+        if lhsDate != rhsDate {
+            return lhsDate > rhsDate
+        }
+        let lhsPriority = callSignalKindPriority(lhs.kind)
+        let rhsPriority = callSignalKindPriority(rhs.kind)
+        if lhsPriority != rhsPriority {
+            return lhsPriority > rhsPriority
+        }
+        return lhs.eventId > rhs.eventId
+    }
+
+    private func latestCallSignal(_ signals: [RelayCallSignal]) -> RelayCallSignal? {
+        signals.max { lhs, rhs in
+            callSignalIsAfter(rhs, lhs)
+        }
+    }
+
+    private func latestCallStateSignal(_ signals: [RelayCallSignal]) -> RelayCallSignal? {
+        signals
+            .filter { $0.kind != "call-ice-candidate" && $0.kind != "call-opaque" }
+            .max { lhs, rhs in
+                callSignalIsAfter(rhs, lhs)
+            }
+    }
+
+    private func rememberLocallyClosedCall(_ callId: String) {
+        let normalized = callId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return }
+        locallyClosedCallIds.insert(normalized)
+        if locallyClosedCallIds.count > 80 {
+            locallyClosedCallIds = Set(Array(locallyClosedCallIds).suffix(80))
+        }
+        UserDefaults.standard.set(Array(locallyClosedCallIds), forKey: locallyClosedCallIdsKey)
+    }
+
+    private func forgetLocallyClosedCall(_ callId: String) {
+        let normalized = callId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if locallyClosedCallIds.remove(normalized) != nil {
+            UserDefaults.standard.set(Array(locallyClosedCallIds), forKey: locallyClosedCallIdsKey)
+        }
+    }
+
+    private func reconcileCallSignals(threads: [ConversationThread], identityId: String) {
+        let terminalKinds = terminalCallSignalKinds
+        if let currentCall = activeCall {
+            let latestRemoteSignal = threads
+                .flatMap { $0.rawThread.callSignals ?? [] }
+                .filter { $0.callId == currentCall.callId && $0.senderId != identityId }
+                .filter { $0.kind != "call-ice-candidate" && $0.kind != "call-opaque" }
+                .max { lhs, rhs in callSignalIsAfter(rhs, lhs) }
+            let updatedCall: ActiveCallState
+            switch latestRemoteSignal?.kind {
+            case "call-answer":
+                stopCallCue()
+                callTimeoutTask?.cancel()
+                let connectedAt = latestRemoteSignal?.createdAt ?? ISO8601DateFormatter().string(from: Date())
+                updatedCall = currentCall.copy(
+                    phase: .signalingReady,
+                    updatedAt: connectedAt,
+                    connectedAt: currentCall.connectedAt ?? connectedAt,
+                    mediaStatus: callMediaEngine.mediaEngineName == "signal-ringrtc-call-manager" ?
+                        "Signal RingRTC media answer applied." :
+                        "WebRTC audio answer applied.",
+                    routingStatus: "Peer accepted encrypted call signaling."
+                )
+            case "call-accepted":
+                stopCallCue()
+                callTimeoutTask?.cancel()
+                let connectedAt = latestRemoteSignal?.createdAt ?? ISO8601DateFormatter().string(from: Date())
+                updatedCall = currentCall.copy(
+                    phase: .signalingReady,
+                    updatedAt: connectedAt,
+                    connectedAt: currentCall.connectedAt ?? connectedAt,
+                    routingStatus: "Peer accepted encrypted call signaling; waiting for media answer."
+                )
+            case "call-ringing":
+                updatedCall = currentCall.copy(
+                    phase: .ringing,
+                    updatedAt: latestRemoteSignal?.createdAt,
+                    routingStatus: "Peer is ringing."
+                )
+            case "call-rejected", "call-busy", "call-timeout", "call-missed", "call-ended":
+                stopCallCue()
+                callTimeoutTask?.cancel()
+                callMediaEngine.stopLocalAudio()
+                updatedCall = currentCall.copy(
+                    phase: .ended,
+                    updatedAt: latestRemoteSignal?.createdAt,
+                    routingStatus: "Peer closed the call."
+                )
+            case "call-error":
+                stopCallCue()
+                callTimeoutTask?.cancel()
+                callMediaEngine.stopLocalAudio()
+                updatedCall = currentCall.copy(
+                    phase: .failed,
+                    updatedAt: latestRemoteSignal?.createdAt,
+                    routingStatus: "Peer reported a call signaling error."
+                )
+            default:
+                updatedCall = currentCall
+            }
+            if updatedCall != currentCall {
+                let remoteTerminal = latestRemoteSignal.map { terminalKinds.contains($0.kind) } ?? false
+                if remoteTerminal || updatedCall.phase == .ended || updatedCall.phase == .failed {
+                    rememberLocallyClosedCall(updatedCall.callId)
+                }
+                if remoteTerminal || updatedCall.phase == .ended || updatedCall.phase == .failed {
+                    activeCall = nil
+                    statusMessage = updatedCall.phase == .failed ? "Call failed." : "Call ended."
+                } else {
+                    activeCall = updatedCall
+                }
+            }
+            if resolveCompetingIncomingOffer(currentCall: currentCall, threads: threads, identityId: identityId) {
+                return
+            }
+            processActiveCallTransportSignals(currentCall: currentCall, threads: threads, identityId: identityId)
+            return
+        }
+
+        guard callsEnabled else {
+            return
+        }
+
+        var latestByCallId: [String: (thread: ConversationThread, signal: RelayCallSignal)] = [:]
+        for thread in threads {
+            for signal in thread.rawThread.callSignals ?? [] {
+                let existing = latestByCallId[signal.callId]
+                if signal.kind != "call-ice-candidate" && signal.kind != "call-opaque" &&
+                    (existing == nil || callSignalIsAfter(signal, existing!.signal)) {
+                    latestByCallId[signal.callId] = (thread, signal)
+                }
+            }
+        }
+        let latestIncoming = latestByCallId.values
+            .filter { candidate in
+                candidate.signal.senderId != identityId &&
+                    !locallyClosedCallIds.contains(candidate.signal.callId) &&
+                    candidate.signal.kind == "call-offer"
+            }
+            .filter { candidate in
+                guard let createdAt = parseCallDate(candidate.signal.createdAt) else {
+                    return true
+                }
+                return Date().timeIntervalSince(createdAt) <= 45
+            }
+            .max { lhs, rhs in callSignalIsAfter(rhs.signal, lhs.signal) }
+
+        guard let latestIncoming else {
+            return
+        }
+        let thread = latestIncoming.thread
+        let signal = latestIncoming.signal
+        guard
+            let remote = thread.participants.first(where: { $0.id == signal.senderId }),
+            callPreflightRejection(thread: thread, currentUserId: identityId, remote: remote) == nil
+        else {
+            return
+        }
+
+        activeCall = ActiveCallState(
+            callId: signal.callId,
+            threadId: thread.id,
+            remoteUserId: remote.id,
+            remoteName: remote.displayName.isEmpty ? remote.username : remote.displayName,
+            direction: .incoming,
+            phase: .incoming,
+            startedAt: signal.createdAt,
+            updatedAt: signal.createdAt,
+            mediaStatus: Self.callSignalingOnlyMediaStatus,
+            routingStatus: "Incoming encrypted call offer."
+        )
+        scheduleCallTimeout(callId: signal.callId)
+        if !isThreadMuted(thread.id) {
+            playCallCueIfEnabled(incoming: true)
+            if !macAppActive, let call = activeCall {
+                Task { await postMacCallNotification(call: call) }
+            }
+        }
+        statusMessage = "Incoming encrypted voice call from \(remote.displayName.isEmpty ? remote.username : remote.displayName)."
+        errorMessage = nil
+    }
+
+    private func resolveCompetingIncomingOffer(
+        currentCall: ActiveCallState,
+        threads: [ConversationThread],
+        identityId: String
+    ) -> Bool {
+        guard !terminalCallPhases.contains(currentCall.phase) else {
+            return false
+        }
+        var latestByCallId: [String: (thread: ConversationThread, signal: RelayCallSignal)] = [:]
+        for thread in threads where thread.id == currentCall.threadId {
+            for signal in thread.rawThread.callSignals ?? [] {
+                guard signal.senderId != identityId,
+                      signal.callId != currentCall.callId,
+                      !locallyClosedCallIds.contains(signal.callId)
+                else {
+                    continue
+                }
+                if signal.kind == "call-ice-candidate" || signal.kind == "call-opaque" {
+                    continue
+                }
+                if let existing = latestByCallId[signal.callId] {
+                    if callSignalIsAfter(signal, existing.signal) {
+                        latestByCallId[signal.callId] = (thread, signal)
+                    }
+                } else {
+                    latestByCallId[signal.callId] = (thread, signal)
+                }
+            }
+        }
+        let latestCompetingOffer = latestByCallId.values
+            .filter { $0.signal.kind == "call-offer" }
+            .filter { candidate in
+                Date().timeIntervalSince(callSignalDate(candidate.signal)) <= 45
+            }
+            .max { lhs, rhs in callSignalIsAfter(rhs.signal, lhs.signal) }
+
+        guard let latestCompetingOffer else {
+            return false
+        }
+        let thread = latestCompetingOffer.thread
+        let signal = latestCompetingOffer.signal
+        guard currentCall.direction == .outgoing,
+              currentCall.phase == .calling || currentCall.phase == .ringing
+        else {
+            rememberLocallyClosedCall(signal.callId)
+            postTerminalCallSignalIfPossible(
+                thread: thread,
+                callId: signal.callId,
+                kind: "call-busy",
+                action: "voice-busy"
+            )
+            return false
+        }
+        if currentCall.callId <= signal.callId {
+            rememberLocallyClosedCall(signal.callId)
+            postTerminalCallSignalIfPossible(
+                thread: thread,
+                callId: signal.callId,
+                kind: "call-busy",
+                action: "voice-busy"
+            )
+            return false
+        }
+
+        guard let remote = thread.participants.first(where: { $0.id == signal.senderId }) else {
+            return false
+        }
+        rememberLocallyClosedCall(currentCall.callId)
+        postTerminalCallSignalIfPossible(
+            thread: thread,
+            callId: currentCall.callId,
+            kind: "call-ended",
+            action: "voice-ended"
+        )
+        callTimeoutTask?.cancel()
+        stopCallCue()
+        callMediaEngine.stopLocalAudio()
+        activeCall = ActiveCallState(
+            callId: signal.callId,
+            threadId: thread.id,
+            remoteUserId: remote.id,
+            remoteName: remote.displayName.isEmpty ? remote.username : remote.displayName,
+            direction: .incoming,
+            phase: .incoming,
+            startedAt: signal.createdAt,
+            updatedAt: signal.createdAt,
+            mediaStatus: Self.callSignalingOnlyMediaStatus,
+            routingStatus: "Incoming encrypted call offer. Simultaneous outgoing call was closed."
+        )
+        scheduleCallTimeout(callId: signal.callId)
+        if !isThreadMuted(thread.id) {
+            playCallCueIfEnabled(incoming: true)
+            if !macAppActive, let call = activeCall {
+                Task { await postMacCallNotification(call: call) }
+            }
+        }
+        statusMessage = "Incoming encrypted voice call from \(remote.displayName.isEmpty ? remote.username : remote.displayName)."
+        errorMessage = nil
+        return true
+    }
+
+    private func processActiveCallTransportSignals(
+        currentCall: ActiveCallState,
+        threads: [ConversationThread],
+        identityId: String
+    ) {
+        guard let identity = currentIdentity,
+              let thread = threads.first(where: { $0.id == currentCall.threadId })
+        else {
+            return
+        }
+        let transportSignals = (thread.rawThread.callSignals ?? [])
+            .filter { $0.callId == currentCall.callId && $0.senderId != identityId }
+            .filter { $0.kind == "call-answer" || $0.kind == "call-ice-candidate" || $0.kind == "call-opaque" }
+            .sorted { callSignalIsAfter($1, $0) }
+        for signal in transportSignals {
+            guard processedCallTransportEventIds.insert(signal.eventId).inserted,
+                  let mediaDescription = decodeCallMediaDescription(signal)
+            else {
+                continue
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let pending = try await self.callMediaEngine.applyRemoteDescription(
+                        mediaDescription,
+                        localUserId: identity.id,
+                        remoteUserId: signal.senderId
+                    )
+                    try await self.postRingRtcDescriptions(
+                        pending,
+                        thread: thread,
+                        identity: identity,
+                        callId: currentCall.callId
+                    )
+                } catch {
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func postTerminalCallSignalIfPossible(
+        thread: ConversationThread,
+        callId: String,
+        kind: String,
+        action: String
+    ) {
+        guard let identity = currentIdentity else { return }
+        Task {
+            _ = try? await postCallSignal(
+                thread: thread,
+                identity: identity,
+                callId: callId,
+                kind: kind,
+                action: action
+            )
+        }
+    }
+
     private func sendStaticMessage(thread: ConversationThread, identity: LocalIdentity, text: String) async throws {
         let roomKey = try roomKeyForThread(thread.rawThread, identity: identity)
         let outbound = try NotrusCrypto.sealMessage(
@@ -3089,7 +4637,8 @@ final class AppModel: ObservableObject {
     private func sendStandardsSignalMessage(
         thread: ConversationThread,
         identity: LocalIdentity,
-        payload: MessagePayload
+        payload: MessagePayload,
+        deliveryRoute: (mailboxHandle: String, deliveryCapability: String)? = nil
     ) async throws {
         guard let signalState = identity.standardsSignalState else {
             throw RelayClientError.requestFailed("This macOS profile is missing its Signal standards state.")
@@ -3148,7 +4697,12 @@ final class AppModel: ObservableObject {
         try persistCurrentIdentity(updatedIdentity)
 
         do {
-            let route = try routingState(for: thread)
+            let route: (mailboxHandle: String, deliveryCapability: String)
+            if let deliveryRoute {
+                route = deliveryRoute
+            } else {
+                route = try routingState(for: thread)
+            }
             _ = try await currentRelayClient.postMessage(
                 mailboxHandle: route.mailboxHandle,
                 deliveryCapability: route.deliveryCapability,
@@ -3166,7 +4720,8 @@ final class AppModel: ObservableObject {
     private func sendStandardsMlsMessage(
         thread: ConversationThread,
         identity: LocalIdentity,
-        payload: MessagePayload
+        payload: MessagePayload,
+        deliveryRoute: (mailboxHandle: String, deliveryCapability: String)? = nil
     ) async throws {
         guard var record = threadRecords[thread.id] else {
             throw RelayClientError.requestFailed("This MLS thread is missing local thread state on this Mac.")
@@ -3253,7 +4808,12 @@ final class AppModel: ObservableObject {
         try persistCurrentIdentity(updatedIdentity)
 
         do {
-            let route = try routingState(for: thread)
+            let route: (mailboxHandle: String, deliveryCapability: String)
+            if let deliveryRoute {
+                route = deliveryRoute
+            } else {
+                route = try routingState(for: thread)
+            }
             _ = try await currentRelayClient.postMessage(
                 mailboxHandle: route.mailboxHandle,
                 deliveryCapability: route.deliveryCapability,
@@ -3800,16 +5360,18 @@ final class AppModel: ObservableObject {
         cached: CachedMessageState?,
         record: ThreadStoreRecord?
     ) -> Bool {
-        if message.editOf != nil {
-            return false
-        }
-        if cached?.hidden == true {
-            return false
-        }
-        guard let purgedAt = record?.purgedAt else {
-            return true
-        }
-        return message.createdAt > purgedAt
+        record?.shouldDisplayAfterLocalHistoryDelete(
+            createdAt: message.createdAt,
+            editOf: message.editOf,
+            cached: cached
+        ) ?? (message.editOf == nil && cached?.hidden != true)
+    }
+
+    private func shouldListThread(_ thread: ConversationThread) -> Bool {
+        threadRecords[thread.id]?.shouldListAfterLocalHistoryDelete(
+            visibleMessageCount: thread.messages.count,
+            isSelected: selectedThreadID == thread.id
+        ) ?? true
     }
 
     private func hiddenMaterializedThread(
@@ -3948,6 +5510,20 @@ final class AppModel: ObservableObject {
         return false
     }
 
+    private func displayBody(cached: CachedMessageState?, fallback: String) -> String {
+        if let body = cached?.body.trimmingCharacters(in: .whitespacesAndNewlines), !body.isEmpty {
+            return body
+        }
+        guard let attachments = cached?.attachments, !attachments.isEmpty else {
+            return fallback
+        }
+        if attachments.count == 1 {
+            let name = attachments[0].fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? "Attachment" : name
+        }
+        return "\(attachments.count) attachments"
+    }
+
     private func materializeStandardsSignalThread(
         thread: RelayThread,
         usersById: [String: RelayUser],
@@ -3999,6 +5575,9 @@ final class AppModel: ObservableObject {
         }
 
         for message in thread.messages {
+            if !record.shouldProcessAfterLocalHistoryDelete(createdAt: message.createdAt) {
+                continue
+            }
             if message.deletedForEveryoneAt != nil {
                 record.messageCache[message.id] = CachedMessageState(
                     attachments: [],
@@ -4142,7 +5721,10 @@ final class AppModel: ObservableObject {
                 senderId: message.senderId,
                 senderName: usersById[message.senderId]?.displayName ?? "Unknown user",
                 createdAt: message.createdAt,
-                body: deleted ? "Message deleted" : cached?.body ?? "Local plaintext unavailable for this Notrus message.",
+                body: deleted ? "Message deleted" : displayBody(
+                    cached: cached,
+                    fallback: "Local plaintext unavailable for this Notrus message."
+                ),
                 editedAt: deleted ? nil : cached?.editedAt,
                 status: deleted ? "deleted-everyone" : cached?.status ?? "missing-local-state"
             )
@@ -4202,6 +5784,9 @@ final class AppModel: ObservableObject {
             }
 
             for message in thread.messages {
+                if !record.shouldProcessAfterLocalHistoryDelete(createdAt: message.createdAt) {
+                    continue
+                }
                 if message.deletedForEveryoneAt != nil {
                     record.messageCache[message.id] = CachedMessageState(
                         attachments: [],
@@ -4336,7 +5921,10 @@ final class AppModel: ObservableObject {
                     senderId: message.senderId,
                     senderName: usersById[message.senderId]?.displayName ?? "Unknown user",
                     createdAt: message.createdAt,
-                    body: deleted ? "Message deleted" : cached?.body ?? "Local plaintext unavailable for this compatible group message.",
+                    body: deleted ? "Message deleted" : displayBody(
+                        cached: cached,
+                        fallback: "Local plaintext unavailable for this compatible group message."
+                    ),
                     editedAt: deleted ? nil : cached?.editedAt,
                     status: deleted ? "deleted-everyone" : cached?.status ?? "missing-local-state"
                 )
@@ -4438,6 +6026,11 @@ final class AppModel: ObservableObject {
         }
 
         for message in thread.messages.dropFirst(record.processedMessageCount) {
+            if !record.shouldProcessAfterLocalHistoryDelete(createdAt: message.createdAt) {
+                record.processedMessageCount += 1
+                record.lastProcessedMessageId = message.id
+                continue
+            }
             guard let sender = usersById[message.senderId] else {
                 record.messageCache[message.id] = CachedMessageState(
                     body: "Sender record missing from directory.",
@@ -4507,7 +6100,10 @@ final class AppModel: ObservableObject {
                 senderId: message.senderId,
                 senderName: usersById[message.senderId]?.displayName ?? "Unknown user",
                 createdAt: message.createdAt,
-                body: cached?.body ?? "Local plaintext unavailable for this MLS message.",
+                body: displayBody(
+                    cached: cached,
+                    fallback: "Local plaintext unavailable for this MLS message."
+                ),
                 status: cached?.status ?? "missing-local-state"
             )
         }

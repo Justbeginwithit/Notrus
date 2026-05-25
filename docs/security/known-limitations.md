@@ -30,3 +30,11 @@ Current project label: beta.
 - Relay downtime can interrupt send and sync.
 - Users should keep a backup communication method for emergency situations.
 - macOS local notifications require the app to still be running. They are not expected after full Quit/Command-Q in this build.
+
+## Calls
+
+- Encrypted one-to-one voice calls remain experimental. Authenticated opaque call signaling, signed media descriptions, authenticated ICE/STUN/TURN discovery, microphone permission gates, call UI surfaces, local call notifications, Android foreground call service coverage, call-history surfaces, and TURN-only routing metadata exist, but calls are not yet stable-grade.
+- POCO/Xiaomi/Redmi HyperOS or Android 16 firmware should be treated as known-risk for calls unless diagnostics explicitly pass. Native WebRTC/RingRTC audio paths have crashed or failed on this device class, so current clients may block calls or fail them defensively rather than retrying into a crash loop.
+- Known active blockers include lock-screen call UI containment on Android, unreliable delivery outside foreground/alive-service states, macOS-to-Android stuck ringing after Android answers, ringtone/ringback state binding, timer delay/`connectedAt` convergence, ghost/stale call state handling, audio routing, and cross-platform media transport validation.
+- Operators still need correctly configured TURN for difficult NATs, and users should understand that call timing, connection attempts, and network routing metadata can be visible to the relay or TURN operator.
+- Video calls and group calls remain later features and must follow [encrypted-calls-roadmap.md](encrypted-calls-roadmap.md), including IP/TURN documentation, spam controls, notification privacy, logging redaction, performance testing, and cross-platform tests before release.

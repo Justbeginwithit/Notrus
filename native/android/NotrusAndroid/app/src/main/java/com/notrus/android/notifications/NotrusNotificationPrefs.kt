@@ -16,6 +16,8 @@ data class NotrusNotificationPreferences(
     val privacyModeOverride: Boolean,
     val soundEnabled: Boolean,
     val vibrationEnabled: Boolean,
+    val foregroundCallPresentation: String,
+    val backgroundCallPresentation: String,
 )
 
 object NotrusNotificationPrefs {
@@ -34,8 +36,14 @@ object NotrusNotificationPrefs {
     const val KEY_NOTIFICATION_PRIVACY_MODE_OVERRIDE = "notification_privacy_mode_override"
     const val KEY_NOTIFICATION_SOUND_ENABLED = "notification_sound_enabled"
     const val KEY_NOTIFICATION_VIBRATION_ENABLED = "notification_vibration_enabled"
+    const val KEY_CALL_FOREGROUND_PRESENTATION = "call_foreground_presentation"
+    const val KEY_CALL_BACKGROUND_PRESENTATION = "call_background_presentation"
+    const val CALL_PRESENTATION_FULLSCREEN = "fullscreen"
+    const val CALL_PRESENTATION_NOTIFICATION_ONLY = "notification-only"
+    const val CALL_PRESENTATION_COMPACT = "compact"
     const val KEY_NOTIFICATION_WAKEUP_IDS = "notification_wakeup_ids"
     const val KEY_NOTIFICATION_SEEN_MESSAGE_IDS = "notification_seen_message_ids"
+    const val KEY_NOTIFICATION_SEEN_CALL_IDS = "notification_seen_call_ids"
     const val KEY_NOTIFICATION_PRIMED_IDENTITIES = "notification_primed_identities"
     const val KEY_APP_FOREGROUND = "app_foreground"
     const val KEY_RELAY_SESSION = "relay_session"
@@ -52,6 +60,10 @@ object NotrusNotificationPrefs {
             privacyModeOverride = preferences.getBoolean(KEY_NOTIFICATION_PRIVACY_MODE_OVERRIDE, false),
             soundEnabled = preferences.getBoolean(KEY_NOTIFICATION_SOUND_ENABLED, true),
             vibrationEnabled = preferences.getBoolean(KEY_NOTIFICATION_VIBRATION_ENABLED, true),
+            foregroundCallPresentation = preferences.getString(KEY_CALL_FOREGROUND_PRESENTATION, CALL_PRESENTATION_FULLSCREEN)
+                ?: CALL_PRESENTATION_FULLSCREEN,
+            backgroundCallPresentation = preferences.getString(KEY_CALL_BACKGROUND_PRESENTATION, CALL_PRESENTATION_FULLSCREEN)
+                ?: CALL_PRESENTATION_FULLSCREEN,
         )
     }
 
@@ -112,6 +124,41 @@ object NotrusNotificationPrefs {
             .toList()
         root.put(identityId, JSONArray(trimmed))
         preferences.edit().putString(KEY_NOTIFICATION_SEEN_MESSAGE_IDS, root.toString()).apply()
+    }
+
+    fun loadSeenCallIds(context: Context, identityId: String): LinkedHashSet<String> {
+        if (identityId.isBlank()) {
+            return linkedSetOf()
+        }
+        val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+        val raw = preferences.getString(KEY_NOTIFICATION_SEEN_CALL_IDS, null) ?: return linkedSetOf()
+        return runCatching {
+            val root = JSONObject(raw)
+            val values = root.optJSONArray(identityId) ?: JSONArray()
+            linkedSetOf<String>().apply {
+                for (index in 0 until values.length()) {
+                    values.optString(index).trim().takeIf { it.isNotBlank() }?.let(::add)
+                }
+            }
+        }.getOrDefault(linkedSetOf())
+    }
+
+    fun saveSeenCallIds(context: Context, identityId: String, seenIds: Collection<String>) {
+        if (identityId.isBlank()) {
+            return
+        }
+        val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+        val root = runCatching {
+            JSONObject(preferences.getString(KEY_NOTIFICATION_SEEN_CALL_IDS, "{}") ?: "{}")
+        }.getOrDefault(JSONObject())
+        val trimmed = seenIds
+            .asSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .takeLast(MAX_TRACKED_IDS_PER_IDENTITY)
+            .toList()
+        root.put(identityId, JSONArray(trimmed))
+        preferences.edit().putString(KEY_NOTIFICATION_SEEN_CALL_IDS, root.toString()).apply()
     }
 
     fun isIdentityNotificationPrimed(context: Context, identityId: String): Boolean {

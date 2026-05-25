@@ -57,6 +57,34 @@ class MessageCachePolicyTest {
     }
 
     @Test
+    fun localHistoryDeleteKeepsThreadHiddenUntilNewerMessagesArrive() {
+        val record = ConversationThreadRecord(
+            purgedAt = "2026-05-05T10:01:00Z",
+            protocol = "signal-pqxdh-double-ratchet-v1",
+            signalPeerUserId = "remote-user",
+        )
+        val oldMessage = RelayMessage(
+            id = "old",
+            senderId = "remote-user",
+            createdAt = "2026-05-05T10:00:00Z",
+        )
+        val newMessage = RelayMessage(
+            id = "new",
+            senderId = "remote-user",
+            createdAt = "2026-05-05T10:02:00Z",
+        )
+
+        assertFalse(MessageCachePolicy.shouldProcessAfterLocalHistoryDelete(record, oldMessage))
+        assertFalse(MessageCachePolicy.shouldDisplayAfterLocalHistoryDelete(record, oldMessage, null))
+        assertFalse(MessageCachePolicy.shouldRequireCacheForProcessedMessage(record, oldMessage, null))
+        assertTrue(MessageCachePolicy.shouldProcessAfterLocalHistoryDelete(record, newMessage))
+        assertTrue(MessageCachePolicy.shouldDisplayAfterLocalHistoryDelete(record, newMessage, null))
+        assertFalse(MessageCachePolicy.shouldListAfterLocalHistoryDelete(record, visibleMessageCount = 0, isSelected = false))
+        assertTrue(MessageCachePolicy.shouldListAfterLocalHistoryDelete(record, visibleMessageCount = 1, isSelected = false))
+        assertTrue(MessageCachePolicy.shouldListAfterLocalHistoryDelete(record, visibleMessageCount = 0, isSelected = true))
+    }
+
+    @Test
     fun unarchivedThreadStaysActive() {
         val record = ConversationThreadRecord(
             hiddenAt = null,

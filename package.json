@@ -23,6 +23,11 @@
     "test:mac-app": "zsh scripts/test-mac-app.sh",
     "test:content-boundary": "node scripts/test-content-boundary.mjs",
     "test:client-surfaces": "node scripts/test-client-surfaces.mjs",
+    "test:calls-roadmap": "node scripts/test-calls-roadmap.mjs",
+    "test:calls-complete-gate": "node scripts/test-calls-complete-gate.mjs",
+    "test:native-voice-calls": "node scripts/test-native-voice-calls.mjs",
+    "test:call-signaling": "node scripts/test-call-signaling.mjs",
+    "test:fast-sync-gate": "node scripts/test-fast-sync-gate.mjs",
     "test:abuse-controls": "node scripts/test-abuse-controls.mjs",
     "test:metadata-boundary": "node scripts/test-metadata-boundary.mjs",
     "test:production-api-boundary": "node scripts/test-production-api-boundary.mjs",
@@ -40,5 +45,8 @@
     "test:emergency-trust-gate": "node scripts/test-emergency-trust-gate.mjs",
     "test:stable-polish-gate": "node scripts/test-stable-polish-gate.mjs",
     "test:beta-readiness": "node scripts/test-beta-readiness.mjs"
+  },
+  "dependencies": {
+    "@signalapp/ringrtc": "2.69.1"
   }
 }

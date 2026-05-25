@@ -87,6 +87,21 @@ enum AccountPortability {
 enum ChatBackupPortability {
     static let backupKind = "notrus-chat-history-v1"
 
+    static func restoredIdentity(
+        current identity: LocalIdentity,
+        backup: ChatBackupIdentitySnapshot
+    ) -> LocalIdentity {
+        identity.updatingStandards(
+            mlsKeyPackage: identity.standardsMlsKeyPackage ?? backup.standardsMlsKeyPackage,
+            mlsState: identity.standardsMlsState ?? backup.standardsMlsState,
+            signalBundle: identity.standardsSignalBundle ?? backup.standardsSignalBundle,
+            signalState: mergedSignalState(
+                current: identity.standardsSignalState,
+                backup: backup.standardsSignalState
+            )
+        )
+    }
+
     static func exportBackupData(
         identity: LocalIdentity,
         threadRecords: [String: ThreadStoreRecord],
@@ -118,5 +133,52 @@ enum ChatBackupPortability {
             throw AccountPortabilityError.unsupportedArchiveFormat
         }
         return backup
+    }
+
+    private static func mergedSignalState(current: String?, backup: String?) -> String? {
+        guard let current, !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return backup
+        }
+        guard let backup, !backup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return current
+        }
+        guard
+            let currentObject = jsonObject(from: current),
+            let backupObject = jsonObject(from: backup)
+        else {
+            return current
+        }
+
+        var merged = backupObject
+        for (key, value) in currentObject {
+            merged[key] = value
+        }
+        for mapKey in ["knownIdentities", "senderKeys", "sessions"] {
+            var map = backupObject[mapKey] as? [String: Any] ?? [:]
+            if let currentMap = currentObject[mapKey] as? [String: Any] {
+                for (key, value) in currentMap {
+                    map[key] = value
+                }
+            }
+            if !map.isEmpty {
+                merged[mapKey] = map
+            }
+        }
+
+        guard JSONSerialization.isValidJSONObject(merged),
+              let data = try? JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys])
+        else {
+            return current
+        }
+        return String(data: data, encoding: .utf8) ?? current
+    }
+
+    private static func jsonObject(from string: String) -> [String: Any]? {
+        guard let data = string.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        return object
     }
 }
