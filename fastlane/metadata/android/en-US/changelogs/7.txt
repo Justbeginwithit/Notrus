@@ -8,5 +8,5 @@ Beta 0.3.4-beta5 refresh
 - Adds Android archived chats, restore, mute, per-message local deletion, read receipts, build identifiers, and clearer About/settings surfaces.
 - Fixes restored Android archived chats falling back into Archived after manual sync or newly reopened direct chats.
 - Improves macOS account recovery and encrypted chat backup import/export, safety-number verification recovery, relay settings display, and secure-session reset handling.
-- Updates GitHub Actions, Gradle, AndroidX, Signal, and Rust dependencies before release.
+- Updates GitHub Actions, Gradle 9.5.1, AndroidX, Signal 0.94.1, and Rust dependencies before release.
 - Documents F-Droid preparation status, conservative security wording, and remaining beta boundaries.

@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-## v0.3.4-beta5 Refresh 4
+## v0.3.4-beta5 Refresh 5
 
 Release date: 2026-05-25
 
-This pre-release refresh supersedes Refresh 3 and publishes the current beta
+This pre-release refresh supersedes Refresh 4 and publishes the current beta
 branch with dependency bump PRs applied, refreshed Android/macOS artifacts,
 large encrypted attachment work, faster sync/polish work, the current
 experimental call surfaces, and a Rust lockfile cleanup for the remaining high
@@ -39,9 +39,9 @@ Dependabot advisory on unused optional `hpke-rs` libcrux packages.
   RingRTC desktop helper packaging.
 - Separated account recovery from encrypted chat backup handling and hardened
   local history/cache behavior around imported/restored histories.
-- Applied dependency bump PRs for GitHub Actions, Gradle wrapper, AndroidX test
-  libraries, AndroidX core, Signal libraries, Rust `rand`, and Rust
-  `serde_json`.
+- Applied dependency bump PRs for GitHub Actions, Gradle wrapper 9.5.1,
+  AndroidX test libraries, AndroidX core, Signal libraries 0.94.1, Rust
+  `rand`, and Rust `serde_json`.
 - Pruned the unused optional `hpke-rs` libcrux backend path from
   `Cargo.lock` with a local dependency-free stub so the release lockfile no
   longer carries vulnerable `libcrux-aead` or `libcrux-chacha20poly1305`
@@ -73,7 +73,7 @@ should not be marketed or relied on as stable voice communication yet.
   - `dist/Notrus.app`
   - `dist/Notrus.zip`
   - `dist/Notrus-0.3.4-beta5.zip`
-  - `dist/Notrus-macOS-0.3.4-beta5-refresh4.zip`
+  - `dist/Notrus-macOS-0.3.4-beta5-refresh5.zip`
 - Android:
   - `dist/android/Notrus-debug.apk`
   - `dist/android/Notrus-release.apk`
@@ -99,9 +99,9 @@ should not be marketed or relied on as stable voice communication yet.
 
 ### Checksums
 
-- `Notrus-0.3.4-beta5-release.apk`: `222cddbd213afdc156f86093ac7f0cc395f3ea2cf65008939a069bab7329ebc2`
-- `Notrus-0.3.4-beta5-debug.apk`: `dc70710a0c705e81157cd78bed6864d63ab5b9839932446be3619455a64123db`
-- `Notrus-macOS-0.3.4-beta5-refresh4.zip`: `7a56d64dc32676b72c789bac6371905a36c7d2b906a33e2d059d8ac87b3366e3`
+- `Notrus-0.3.4-beta5-release.apk`: `5c1f63985fd13a1f98cba24e5a5a6818cbeeb2572148589448652693da7d231b`
+- `Notrus-0.3.4-beta5-debug.apk`: `1a63645afa48a519720d4c867695ebd8b0da2852e51ca883eefff09dd282dd01`
+- `Notrus-macOS-0.3.4-beta5-refresh5.zip`: `7a56d64dc32676b72c789bac6371905a36c7d2b906a33e2d059d8ac87b3366e3`
 
 ### Earlier beta notes carried forward
 
