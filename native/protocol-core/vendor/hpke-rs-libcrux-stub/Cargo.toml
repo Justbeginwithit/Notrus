@@ -1,0 +1,14 @@
+[package]
+name = "hpke-rs-libcrux"
+version = "0.6.1"
+edition = "2021"
+publish = false
+
+[lib]
+name = "hpke_rs_libcrux"
+path = "src/lib.rs"
+
+[features]
+default = []
+deterministic-prng = []
+std = []

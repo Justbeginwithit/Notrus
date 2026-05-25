@@ -25,3 +25,10 @@ rand09 = { package = "rand", version = "0.9" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
+
+[patch.crates-io]
+# The OpenMLS RustCrypto provider does not enable hpke-rs' optional libcrux
+# backend, but Cargo.lock still records optional dependencies from hpke-rs.
+# Keep the unused optional backend local and dependency-free so release
+# dependency scanning does not carry vulnerable libcrux AEAD packages.
+hpke-rs-libcrux = { path = "vendor/hpke-rs-libcrux-stub" }
