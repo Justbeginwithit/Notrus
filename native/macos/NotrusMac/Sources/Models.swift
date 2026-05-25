@@ -1064,11 +1064,14 @@ private func transportPaddingFill(visibleSize: Int) -> String? {
 
 extension OutboundMessage {
     func relayTransportForm() -> OutboundMessage {
-        let visibleSize =
-            (ciphertext?.count ?? 0) +
-            (wireMessage?.count ?? 0) +
-            (signature?.count ?? 0) +
-            (messageKind?.count ?? 0)
+        let ciphertextSize = ciphertext?.count ?? 0
+        let wireMessageSize = wireMessage?.count ?? 0
+        let signatureSize = signature?.count ?? 0
+        let messageKindSize = messageKind?.count ?? 0
+        let visibleSize = max(ciphertextSize + wireMessageSize + signatureSize + messageKindSize, 1)
+        let resolvedPaddingBucket = paddingBucket ?? nextTransportBucket(for: visibleSize)
+        let resolvedTransportPadding = transportPaddingFill(visibleSize: visibleSize)
+
         return OutboundMessage(
             ciphertext: ciphertext,
             counter: counter,
@@ -1078,13 +1081,13 @@ extension OutboundMessage {
             id: id,
             iv: iv,
             messageKind: messageKind,
-            paddingBucket: paddingBucket ?? nextTransportBucket(for: max(visibleSize, 1)),
+            paddingBucket: resolvedPaddingBucket,
             protocolField: protocolField,
             ratchetPublicJwk: ratchetPublicJwk,
             senderId: nil,
             signature: signature,
             threadId: nil,
-            transportPadding: transportPaddingFill(visibleSize: max(visibleSize, 1)),
+            transportPadding: resolvedTransportPadding,
             wireMessage: wireMessage
         )
     }
@@ -1092,7 +1095,11 @@ extension OutboundMessage {
 
 extension AttachmentUploadRequest {
     func relayTransportForm() -> AttachmentUploadRequest {
-        let visibleSize = (ciphertext?.count ?? 0) + (iv?.count ?? 0) + sha256.count
+        let ciphertextSize = ciphertext?.count ?? 0
+        let ivSize = iv?.count ?? 0
+        let visibleSize = max(ciphertextSize + ivSize + sha256.count, 1)
+        let resolvedTransportPadding = transportPaddingFill(visibleSize: visibleSize)
+
         return AttachmentUploadRequest(
             byteLength: byteLength,
             ciphertext: ciphertext,
@@ -1106,7 +1113,7 @@ extension AttachmentUploadRequest {
             chunkSize: chunkSize,
             chunkCount: chunkCount,
             chunks: chunks,
-            transportPadding: transportPaddingFill(visibleSize: max(visibleSize, 1))
+            transportPadding: resolvedTransportPadding
         )
     }
 }
