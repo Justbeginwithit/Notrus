@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -98,7 +99,16 @@ function requestJson(origin, pathname, { method = "GET", headers = {}, body = nu
         response.on("data", (chunk) => chunks.push(chunk));
         response.on("end", () => {
           const raw = Buffer.concat(chunks).toString("utf8");
-          const decoded = raw ? JSON.parse(raw) : {};
+          let decoded = {};
+          if (raw) {
+            try {
+              decoded = JSON.parse(raw);
+            } catch (error) {
+              const snippet = raw.slice(0, 160).replace(/\s+/g, " ");
+              reject(new Error(`${method} ${pathname} returned invalid JSON: ${response.statusCode} ${snippet}`));
+              return;
+            }
+          }
           if ((response.statusCode ?? 500) < 200 || (response.statusCode ?? 500) > 299) {
             reject(new Error(`${pathname} failed: ${response.statusCode} ${decoded.error ?? raw}`));
             return;
@@ -113,6 +123,23 @@ function requestJson(origin, pathname, { method = "GET", headers = {}, body = nu
       request.write(payload);
     }
     request.end();
+  });
+}
+
+async function freeLoopbackPort() {
+  return await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      server.close(() => {
+        if (address && typeof address === "object") {
+          resolve(address.port);
+          return;
+        }
+        reject(new Error("Unable to reserve a loopback port for retention relay."));
+      });
+    });
   });
 }
 
@@ -160,7 +187,7 @@ async function main() {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), "notrus-retention-"));
   const storePath = path.join(tempRoot, "store.json");
   const secretDir = path.join(tempRoot, "secrets");
-  const port = 3064;
+  const port = await freeLoopbackPort();
   const origin = `http://127.0.0.1:${port}`;
   const suffix = randomBytes(4).toString("hex");
   const alice = identityPayload({
