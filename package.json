@@ -47,6 +47,6 @@
     "test:beta-readiness": "node scripts/test-beta-readiness.mjs"
   },
   "dependencies": {
-    "@signalapp/ringrtc": "2.69.1"
+    "@signalapp/ringrtc": "2.70.2"
   }
 }
